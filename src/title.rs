@@ -52,6 +52,23 @@ impl HudSearch {
     }
 }
 
+fn update_region(st: &mut Option<HudSearch>, key: (u32, usize), region: (usize, usize), read: bool, found: bool) {
+    if let Some(h) = st.as_mut().filter(|h| h.key == key) {
+        if let Search::Found(current, misses) = &mut h.state {
+            if *current == region {
+                if found {
+                    *misses = 0;
+                } else {
+                    *misses += 1;
+                    if !read || *misses >= 20 {
+                        *st = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Sweeps the title's private heap regions (64 MiB to 512 MiB, above 4 GB, biggest first, two minutes at most)
 /// for the one where [`labels_in`] finds a live area label.
 fn find_hud_region(t: &Target) -> Option<(usize, usize)> {
@@ -83,6 +100,7 @@ pub fn labels_in(buf: &[u8], base: usize) -> Vec<String> {
     const MAX_LABELS: usize = 64;
     let mut cands: Vec<(usize, String)> = Vec::new();
     for tag in memchr::memmem::find_iter(buf, b"$fon") {
+        // (the cap is on names found, not on tags: the markup tag is common, names before it are not)
         if cands.len() >= MAX_LABELS {
             break;
         }
@@ -114,7 +132,8 @@ pub fn labels_in(buf: &[u8], base: usize) -> Vec<String> {
     // pass 1: string objects {chars = a candidate's text, len, cap}
     let texts: std::collections::HashMap<u64, usize> = cands.iter().enumerate().map(|(i, (at, _))| (*at as u64, i)).collect();
     let mut objects: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
-    for w in (0..buf.len().saturating_sub(24)).step_by(8) {
+    let aligned = base.wrapping_neg() & 7;
+    for w in (aligned..buf.len().saturating_sub(23)).step_by(8) {
         let Some(chars) = qword(w) else { break };
         if let Some(&i) = texts.get(&chars) {
             let (len, cap) = (qword(w + 8).unwrap_or(0), qword(w + 16).unwrap_or(0));
@@ -128,7 +147,7 @@ pub fn labels_in(buf: &[u8], base: usize) -> Vec<String> {
     }
     // pass 2: pointers to those objects
     let mut owned = vec![false; cands.len()];
-    for o in (0..buf.len().saturating_sub(8)).step_by(8) {
+    for o in (aligned..buf.len().saturating_sub(7)).step_by(8) {
         let Some(v) = qword(o) else { break };
         if in_region(v) {
             if let Some(&i) = objects.get(&v) {
@@ -258,20 +277,9 @@ impl Title {
             crate::log::say(format!("GTA VI RPC: reading the HUD's region took {:.1} s", t0.elapsed().as_secs_f32()));
         }
         let mut st = HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner());
-        match (&found, st.as_mut()) {
-            (Some(name), _) => {
-                *LAST_AREA.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
-            }
-            (None, Some(h)) if h.key == key => {
-                // the region is gone, or has had no label for a while (a reload moved the HUD): look again
-                let stale = !read || matches!(h.state, Search::Found(_, misses) if misses >= 20);
-                if stale {
-                    *st = None;
-                } else if let Search::Found(_, misses) = &mut h.state {
-                    *misses += 1;
-                }
-            }
-            _ => {}
+        update_region(&mut st, key, region, read, found.is_some());
+        if let Some(name) = &found {
+            *LAST_AREA.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
         }
         found
     }
@@ -327,6 +335,53 @@ mod tests {
         h.state = Search::Searching(current.clone());
         h.finish(&current, Some((0x3000, 16)));
         assert!(matches!(h.state, Search::Found((0x3000, 16), 0)));
+    }
+
+    #[test]
+    fn region_expires_after_twenty_consecutive_misses_or_a_failed_read() {
+        let key = (7, 0x1000);
+        let region = (0x2000, 64);
+        let mut st = Some(HudSearch { key, state: Search::Found(region, 0) });
+        for _ in 0..19 {
+            update_region(&mut st, key, region, true, false);
+        }
+        assert!(matches!(st.as_ref().unwrap().state, Search::Found(_, 19)));
+        update_region(&mut st, key, region, true, true);
+        assert!(matches!(st.as_ref().unwrap().state, Search::Found(_, 0)));
+        for _ in 0..19 {
+            update_region(&mut st, key, region, true, false);
+        }
+        assert!(st.is_some());
+        update_region(&mut st, key, region, true, false);
+        assert!(st.is_none());
+
+        st = Some(HudSearch { key, state: Search::Found(region, 0) });
+        update_region(&mut st, (8, key.1), region, false, false);
+        update_region(&mut st, key, (0x3000, 64), false, false);
+        assert!(matches!(st.as_ref().unwrap().state, Search::Found(_, 0)));
+        update_region(&mut st, key, region, false, false);
+        assert!(st.is_none());
+    }
+
+    #[test]
+    fn ownership_at_the_buffer_end_and_absolute_alignment() {
+        let base = 0x9_a000_0000usize;
+        for (object, owner) in [(0xe8, 0x80), (0x80, 0xf8)] {
+            let mut buf = vec![0u8; 0x100];
+            for (i, c) in "Hamlet".encode_utf16().enumerate() {
+                buf[0x20 + 2 * i..0x22 + 2 * i].copy_from_slice(&c.to_le_bytes());
+            }
+            buf[0x34..0x38].copy_from_slice(b"$fon");
+            buf[object..object + 8].copy_from_slice(&((base + 0x20) as u64).to_le_bytes());
+            buf[object + 8..object + 16].copy_from_slice(&7u64.to_le_bytes());
+            buf[object + 16..object + 24].copy_from_slice(&7u64.to_le_bytes());
+            buf[owner..owner + 8].copy_from_slice(&((base + object) as u64).to_le_bytes());
+            assert_eq!(labels_in(&buf, base), vec!["Hamlet"]);
+            // Slicing changes relative offsets, but the absolute addresses stay aligned.
+            for offset in 1..8 {
+                assert_eq!(labels_in(&buf[offset..], base + offset), vec!["Hamlet"]);
+            }
+        }
     }
 
     /// A region with two labels: a stale one (no owner) and the live one (string object + a pointer to it).
