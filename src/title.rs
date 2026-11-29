@@ -110,7 +110,7 @@ fn find_hud_label(t: &Target, base: usize, layout: &'static Layout) -> Option<us
     let found = matches.iter().copied().find(|&at| probe.is_label_record(at) && probe.read_label(at).is_some()).or_else(|| matches.first().copied());
     crate::log::say(match found {
         Some(at) => format!("GTA VI RPC: the HUD's area label widget is at {at:#x} ({} candidates, {:.0} s)", matches.len(), t0.elapsed().as_secs_f32()),
-        None => format!("GTA VI RPC: the HUD's area label widget was not found ({:.0} s); trying again in five minutes", t0.elapsed().as_secs_f32()),
+        None => format!("GTA VI RPC: the HUD's area label widget was not found ({:.0} s); the HUD makes it when it first shows an area; trying again in 90 s", t0.elapsed().as_secs_f32()),
     });
     found
 }
@@ -185,7 +185,7 @@ impl Title {
                 Some(h) if h.key == key => match h.state.clone() {
                     Search::Found(at) => Some(at),
                     Search::Searching(_) => return None,
-                    Search::NotFound(when) if when.elapsed() < Duration::from_secs(300) => return None,
+                    Search::NotFound(when) if when.elapsed() < Duration::from_secs(90) => return None,
                     Search::NotFound(_) => None,
                 },
                 _ => None,
@@ -304,7 +304,7 @@ mod tests {
         h.finish(&old, Some(0x2000));
         assert!(matches!(&h.state, Search::Searching(token) if std::sync::Arc::ptr_eq(token, &current)));
         h.finish(&current, None);
-        assert!(matches!(h.state, Search::NotFound(when) if when.elapsed() < Duration::from_secs(300)));
+        assert!(matches!(h.state, Search::NotFound(when) if when.elapsed() < Duration::from_secs(90)));
         h.finish(&old, Some(0x2000));
         assert!(matches!(h.state, Search::NotFound(_)));
         h.state = Search::Searching(current.clone());
