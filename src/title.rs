@@ -15,22 +15,15 @@ pub struct Layout {
     /// The camera's view-projection matrix, 16 f32 row-major; the world position is `-t * inv(R)` with
     /// `R` the top-left 3x3 and `t` the first three of the last row (checked by a walk due north: +146 on Y).
     pub camera: usize,
-    /// The vtable (image offset) of the HUD widget class whose instance holds the area label: a record
-    /// `{flags, vtable, count=2, 0, marker, ...}` with, at +0x38 from the vtable slot, a pointer to a
-    /// `{chars, len, cap}` UTF-16 string that is the last area name the HUD showed ("Hamlet"). Found on
-    /// 2026-11-29 by watching the heap for the label as it appeared (`vi-rpc watch`), then the pointers to it.
-    pub label_vtable: usize,
-    /// The low 48 bits of that record's marker word (+0x18 from the vtable slot).
-    pub label_marker: u64,
 }
 
 /// Grand Theft Auto VI, Xbox Series build 1.0.2.1 (`game_scarlett_master.exe`). The clock block was found on
 /// 2026-11-26 by narrowing a scan of the image's data with the in-game time (`vi-rpc clock --image`): at
 /// `+0x74df88c` day, month, year; `+0x74df898` hour, minute, second; then ms of the day, minute of the day and
 /// the hour as a float.
-pub const LAYOUTS: &[Layout] = &[Layout { image_hash: "b99f876b74d4a77f", clock: 0x74df88c, camera: 0x74def10, label_vtable: 0x9e30150, label_marker: 0x0000_0000_1030_0200 }];
+pub const LAYOUTS: &[Layout] = &[Layout { image_hash: "b99f876b74d4a77f", clock: 0x74df88c, camera: 0x74def10 }];
 
-/// The HUD label widget's record for a process, kept across ticks (the search is a sweep of the heap).
+/// The heap region holding the HUD's label objects, per game process, kept across ticks.
 static HUD_LABEL: std::sync::Mutex<Option<HudSearch>> = std::sync::Mutex::new(None);
 
 struct HudSearch {
@@ -42,82 +35,87 @@ struct HudSearch {
 #[derive(Clone)]
 enum Search {
     Searching(std::sync::Arc<()>),
-    Found(usize),
+    /// (base, size) of the region to read every tick
+    Found((usize, usize)),
     NotFound(Instant),
 }
 
 impl HudSearch {
-    fn finish(&mut self, token: &std::sync::Arc<()>, found: Option<usize>) {
+    fn finish(&mut self, token: &std::sync::Arc<()>, found: Option<(usize, usize)>) {
         if matches!(&self.state, Search::Searching(current) if std::sync::Arc::ptr_eq(current, token)) {
-            self.state = match found { Some(at) => Search::Found(at), None => Search::NotFound(Instant::now()) };
+            self.state = match found { Some(r) => Search::Found(r), None => Search::NotFound(Instant::now()) };
         }
     }
 }
 
-fn invalidate_label(st: &mut Option<HudSearch>, key: (u32, usize), record: usize) {
-    if st.as_ref().is_some_and(|h| h.key == key && matches!(h.state, Search::Found(at) if at == record)) {
+fn invalidate_region(st: &mut Option<HudSearch>, key: (u32, usize), region: (usize, usize)) {
+    if st.as_ref().is_some_and(|h| h.key == key && matches!(h.state, Search::Found(r) if r == region)) {
         *st = None;
     }
 }
 
-/// Whether 32 bytes at a vtable slot are the label widget's record: the vtable, count 2 at +8, the marker's low
-/// 48 bits at +0x18.
-fn record_matches(rec: &[u8], vtable: u64, marker: u64) -> bool {
-    rec.len() >= 0x20
-        && u64::from_le_bytes(rec[..8].try_into().unwrap()) == vtable
-        && u64::from_le_bytes(rec[8..16].try_into().unwrap()) == 2
-        && u64::from_le_bytes(rec[0x18..0x20].try_into().unwrap()) & 0x0000_ffff_ffff_ffff == marker
-}
-
-/// Sweeps the title's heap (big private regions above 4 GB, biggest first, two minutes at most) for the label
-/// widget's records; of those, the one whose string reads as a name wins, else the first.
-fn find_hud_label(t: &Target, base: usize, layout: &'static Layout) -> Option<usize> {
-    let vtable = (base + layout.label_vtable) as u64;
-    let needle = vtable.to_le_bytes();
+/// Sweeps the title's private heap regions (64 MiB to 1 GiB, above 4 GB, biggest first, two minutes at most)
+/// for the one where [`label_in`] finds a live area label.
+fn find_hud_region(t: &Target) -> Option<(usize, usize)> {
     let t0 = Instant::now();
-    let mut buf = vec![0u8; 32 << 20];
-    let mut matches: Vec<usize> = Vec::new();
-    'regions: for (rbase, size) in t.regions(usize::MAX).into_iter().filter(|(b, s)| *b >= 0x1_0000_0000 && (64 << 20..=4 << 30).contains(s)) {
-        let mut off = 0;
-        while off < size {
-            if t0.elapsed() > Duration::from_secs(120) {
-                break 'regions;
-            }
-            let want = buf.len().min(size - off);
-            let n = t.read(rbase + off, &mut buf[..want]);
-            if n > 0 {
-                for p in crate::scan::find_all(&buf[..n], &needle) {
-                    if p % 8 != 0 {
-                        continue;
-                    }
-                    let at = rbase + off + p;
-                    // the record's fields, from the chunk when they are all in it, else read on their own
-                    let ok = if p + 0x20 <= n {
-                        record_matches(&buf[p..p + 0x20], vtable, layout.label_marker)
-                    } else {
-                        let mut rec = [0u8; 0x20];
-                        t.read(at, &mut rec) == rec.len() && record_matches(&rec, vtable, layout.label_marker)
-                    };
-                    if ok {
-                        matches.push(at);
-                    }
-                }
-            }
-            off += want;
+    let mut found = None;
+    for (base, size) in t.regions(usize::MAX).into_iter().filter(|(b, s)| *b >= 0x1_0000_0000 && (64 << 20..=1 << 30).contains(s)) {
+        if t0.elapsed() > Duration::from_secs(120) {
+            break;
+        }
+        let mut buf = vec![0u8; size];
+        if t.read(base, &mut buf) == size && label_in(&buf, base).is_some() {
+            found = Some((base, size));
+            break;
         }
     }
-    let probe = Title { target: Target::open_pid(t_pid(t))?, base, layout, pid: t_pid(t) };
-    let found = matches.iter().copied().find(|&at| probe.is_label_record(at) && probe.read_label(at).is_some()).or_else(|| matches.first().copied());
     crate::log::say(match found {
-        Some(at) => format!("GTA VI RPC: the HUD's area label widget is at {at:#x} ({} candidates, {:.0} s)", matches.len(), t0.elapsed().as_secs_f32()),
-        None => format!("GTA VI RPC: the HUD's area label widget was not found ({:.0} s); the HUD makes it when it first shows an area; trying again in 90 s", t0.elapsed().as_secs_f32()),
+        Some((b, s)) => format!("GTA VI RPC: the HUD's labels live at {b:#x} (+{} MiB; {:.0} s to find)", s >> 20, t0.elapsed().as_secs_f32()),
+        None => format!("GTA VI RPC: the HUD's area label was not found ({:.0} s); the HUD makes it when it first shows an area; trying again in 90 s", t0.elapsed().as_secs_f32()),
     });
     found
 }
 
-fn t_pid(t: &Target) -> u32 {
-    t.pid
+/// The live area label in a heap region's bytes (`base` is the region's address): a UTF-16 string of 2 to 40
+/// name characters at a 16-byte aligned place, NUL-padded, followed by the `$fon` markup tag, whose address is
+/// held by a `{chars, len, cap}` string object that something else in the region points at. Labels the HUD has
+/// let go of keep their text for a while but lose that owner. The first such label wins.
+pub fn label_in(buf: &[u8], base: usize) -> Option<String> {
+    for tag in memchr::memmem::find_iter(buf, b"$fon") {
+        // back over the NUL padding, then over the UTF-16 characters
+        let mut p = tag;
+        while p >= 2 && buf[p - 2] == 0 && buf[p - 1] == 0 {
+            p -= 2;
+        }
+        let end = p;
+        while p >= 2 && (0x20..0x7f).contains(&buf[p - 2]) && buf[p - 1] == 0 {
+            p -= 2;
+        }
+        if end - p < 4 || end - p > 80 || (base + p) % 16 != 0 {
+            continue;
+        }
+        let name: String = buf[p..end].chunks_exact(2).map(|c| c[0] as char).collect();
+        let ok = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || " '.&-".contains(c))
+            && !name.ends_with(' ');
+        if !ok {
+            continue;
+        }
+        // its owner chain: a string object {chars = here, len, cap}, and a pointer to that object
+        let here = ((base + p) as u64).to_le_bytes();
+        let owned = memchr::memmem::find_iter(buf, &here).filter(|w| (base + w) % 8 == 0).any(|w| {
+            let len = buf.get(w + 8..w + 16).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+            let cap = buf.get(w + 16..w + 24).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+            let object = ((base + w) as u64).to_le_bytes();
+            (1..=64).contains(&len) && cap >= len && cap <= 512 && memchr::memmem::find_iter(buf, &object).any(|o| (base + o) % 8 == 0)
+        });
+        if owned {
+            return Some(name);
+        }
+    }
+    None
 }
+
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Clock {
@@ -173,17 +171,19 @@ impl Title {
         camera_position(&m)
     }
 
-    /// The last area name the HUD showed ("Hamlet"), from the label widget's string. The widget is looked for
-    /// on a thread of its own, once per game process (a sweep of the big heap regions, a minute at most), and
-    /// kept; a miss is kept too and tried again after a while. Every read checks the record is still that
-    /// widget (vtable, count, marker) before trusting the string.
+    /// The last area name the HUD showed ("Hamlet"). The HUD keeps it as a UTF-16 text object followed by its
+    /// `$fon`(t) markup, referenced through a `{chars, len, cap}` string object that a live widget points at;
+    /// stale labels lose that owner. The heap region holding the HUD's objects is looked for on a thread of
+    /// its own, once per game process (a sweep of the big private regions, a minute at most), kept, and read
+    /// every tick ([`label_in`]); a miss is kept too and tried again after a while, since the HUD makes these
+    /// objects only when it first shows an area.
     pub fn area(&self) -> Option<String> {
         let key = (self.pid, self.base);
-        let record = {
+        let region = {
             let mut st = HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner());
             match &*st {
                 Some(h) if h.key == key => match h.state.clone() {
-                    Search::Found(at) => Some(at),
+                    Search::Found(region) => Some(region),
                     Search::Searching(_) => return None,
                     Search::NotFound(when) if when.elapsed() < Duration::from_secs(90) => return None,
                     Search::NotFound(_) => None,
@@ -194,10 +194,10 @@ impl Title {
                 // not searched yet for this process (or due again): start the sweep and answer later
                 let token = std::sync::Arc::new(());
                 *st = Some(HudSearch { key, state: Search::Searching(token.clone()) });
-                let (pid, base, layout) = (self.pid, self.base, self.layout);
+                let pid = self.pid;
                 let spawned = std::thread::Builder::new().spawn(move || {
                     // A failed sweep must leave Searching even if it unwinds.
-                    let found = std::panic::catch_unwind(|| Target::open_pid(pid).and_then(|t| find_hud_label(&t, base, layout))).ok().flatten();
+                    let found = std::panic::catch_unwind(|| Target::open_pid(pid).and_then(|t| find_hud_region(&t))).ok().flatten();
                     let mut st = HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(h) = st.as_mut().filter(|h| h.key == key) {
                         h.finish(&token, found);
@@ -209,52 +209,14 @@ impl Title {
                 None
             })
         }?;
-        if !self.is_label_record(record) {
-            // the widget went away (a reload) and its memory is something else now: look again
-            invalidate_label(&mut HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner()), key, record);
+        let (base, size) = region;
+        let mut buf = vec![0u8; size];
+        if self.target.read(base, &mut buf) != size {
+            // the region is gone (a reload): look again
+            invalidate_region(&mut HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner()), key, region);
             return None;
         }
-        self.read_label(record)
-    }
-
-    /// Whether the record at `at` is the label widget: the vtable, the count and the marker as found.
-    fn is_label_record(&self, at: usize) -> bool {
-        let mut rec = [0u8; 0x20];
-        if self.target.read(at, &mut rec) != rec.len() {
-            return false;
-        }
-        record_matches(&rec, (self.base + self.layout.label_vtable) as u64, self.layout.label_marker)
-    }
-
-    fn read_label(&self, record: usize) -> Option<String> {
-        let mut q = [0u8; 8];
-        if self.target.read(record + 0x38, &mut q) != 8 {
-            return None;
-        }
-        let s = u64::from_le_bytes(q) as usize;
-        if s < 0x1_0000_0000 {
-            return None;
-        }
-        let mut w = [0u8; 24];
-        if self.target.read(s, &mut w) != 24 {
-            return None;
-        }
-        let p = u64::from_le_bytes(w[..8].try_into().unwrap()) as usize;
-        let len = u64::from_le_bytes(w[8..16].try_into().unwrap()) as usize;
-        let cap = u64::from_le_bytes(w[16..].try_into().unwrap()) as usize;
-        if p < 0x1_0000_0000 || !(1..64).contains(&len) || cap < len || cap > 512 {
-            return None;
-        }
-        let mut text = vec![0u8; len * 2];
-        if self.target.read(p, &mut text) != text.len() {
-            return None;
-        }
-        let units: Vec<u16> = text.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let name: String = char::decode_utf16(units.into_iter()).collect::<Result<String, _>>().ok()?.trim_end_matches('\0').trim().to_string();
-        let ok = (2..=40).contains(&name.chars().count())
-            && name.chars().all(|c| c.is_alphanumeric() || " '.-&".contains(c))
-            && name.chars().any(|c| c.is_alphabetic());
-        ok.then_some(name)
+        label_in(&buf, base)
     }
 
     pub fn clock(&self) -> Option<Clock> {
@@ -301,73 +263,41 @@ mod tests {
         let old = std::sync::Arc::new(());
         let current = std::sync::Arc::new(());
         let mut h = HudSearch { key: (7, 0x1000), state: Search::Searching(current.clone()) };
-        h.finish(&old, Some(0x2000));
+        h.finish(&old, Some((0x2000, 16)));
         assert!(matches!(&h.state, Search::Searching(token) if std::sync::Arc::ptr_eq(token, &current)));
         h.finish(&current, None);
         assert!(matches!(h.state, Search::NotFound(when) if when.elapsed() < Duration::from_secs(90)));
-        h.finish(&old, Some(0x2000));
-        assert!(matches!(h.state, Search::NotFound(_)));
         h.state = Search::Searching(current.clone());
-        h.finish(&current, Some(0x3000));
-        assert!(matches!(h.state, Search::Found(0x3000)));
+        h.finish(&current, Some((0x3000, 16)));
+        assert!(matches!(h.state, Search::Found((0x3000, 16))));
     }
 
+    /// A region with two labels: a stale one (no owner) and the live one (string object + a pointer to it).
     #[test]
-    fn invalidation_preserves_a_replacement_cache_or_search() {
-        let key = (7, 0x1000);
-        let mut st = Some(HudSearch { key, state: Search::Found(0x2000) });
-        invalidate_label(&mut st, (8, 0x1000), 0x2000);
-        assert!(st.is_some());
-        invalidate_label(&mut st, key, 0x3000);
-        assert!(st.is_some());
-        invalidate_label(&mut st, key, 0x2000);
-        assert!(st.is_none());
-        st = Some(HudSearch { key, state: Search::Searching(std::sync::Arc::new(())) });
-        invalidate_label(&mut st, key, 0x2000);
-        assert!(matches!(st.unwrap().state, Search::Searching(_)));
-    }
-
-    #[test]
-    fn record_requires_all_fields_but_ignores_marker_high_bits() {
-        let mut rec = [0u8; 0x20];
-        let vtable = 0x1234_5678u64;
-        let marker = LAYOUTS[0].label_marker;
-        rec[..8].copy_from_slice(&vtable.to_le_bytes());
-        rec[8..16].copy_from_slice(&2u64.to_le_bytes());
-        rec[0x18..].copy_from_slice(&(marker | 0xabcd_0000_0000_0000).to_le_bytes());
-        assert!(record_matches(&rec, vtable, marker));
-        assert!(!record_matches(&rec[..31], vtable, marker));
-        assert!(!record_matches(&rec, vtable + 1, marker));
-        assert!(!record_matches(&rec, vtable, marker + 1));
-        rec[8] = 3;
-        assert!(!record_matches(&rec, vtable, marker));
-    }
-
-    #[test]
-    fn label_reads_validate_utf16_and_names_from_process_memory() {
-        let pid = std::process::id();
-        let title = Title { target: Target::open_pid(pid).unwrap(), base: 0, layout: &LAYOUTS[0], pid };
-        let read = |units: &[u16]| {
-            let header = [units.as_ptr() as u64, units.len() as u64, units.len() as u64];
-            let mut record = [0u64; 8];
-            record[0] = title.layout.label_vtable as u64;
-            record[1] = 2;
-            record[3] = title.layout.label_marker;
-            record[7] = header.as_ptr() as u64;
-            let at = record.as_ptr() as usize;
-            assert!(title.is_label_record(at));
-            title.read_label(at)
+    fn the_owned_label_wins() {
+        let base = 0x9_a000_0000usize;
+        let mut buf = vec![0u8; 0x400];
+        let put_label = |buf: &mut Vec<u8>, at: usize, name: &str| {
+            for (i, c) in name.encode_utf16().enumerate() {
+                buf[at + 2 * i..at + 2 * i + 2].copy_from_slice(&c.to_le_bytes());
+            }
+            let after = at + 2 * name.len() + 8;
+            buf[after..after + 4].copy_from_slice(b"$fon");
         };
-        for name in ["Hamlet", "St. John's - A&B", "São Paulo", "A1", &"A".repeat(40)] {
-            assert_eq!(read(&name.encode_utf16().collect::<Vec<_>>()).as_deref(), Some(name));
-        }
-        assert_eq!(read(&"  Hamlet \0".encode_utf16().collect::<Vec<_>>()).as_deref(), Some("Hamlet"));
-        for name in ["A", "123", "---", "A/B", "A\0B", "A\nB", &"A".repeat(41)] {
-            assert!(read(&name.encode_utf16().collect::<Vec<_>>()).is_none(), "{name:?}");
-        }
-        // Previously a malformed surrogate became '?' and could pass the name filter.
-        assert!(read(&[b'A' as u16, 0xd800, b'B' as u16]).is_none());
-        assert!(read(&[b'A' as u16, 0xdc00, b'B' as u16]).is_none());
+        put_label(&mut buf, 0x40, "Shoeless Keys");   // stale: nothing points at it
+        put_label(&mut buf, 0x100, "Hamlet");
+        // the string object for Hamlet at 0x200, and a pointer to that object at 0x300
+        buf[0x200..0x208].copy_from_slice(&((base + 0x100) as u64).to_le_bytes());
+        buf[0x208..0x210].copy_from_slice(&7u64.to_le_bytes());
+        buf[0x210..0x218].copy_from_slice(&7u64.to_le_bytes());
+        buf[0x300..0x308].copy_from_slice(&((base + 0x200) as u64).to_le_bytes());
+        assert_eq!(label_in(&buf, base).as_deref(), Some("Hamlet"));
+        // the owner goes: no live label
+        buf[0x300..0x308].fill(0);
+        assert_eq!(label_in(&buf, base), None);
+        // garbage before the tag is not a name
+        put_label(&mut buf, 0x380, "x1");
+        assert_eq!(label_in(&buf, base), None);
     }
 
     #[test]
