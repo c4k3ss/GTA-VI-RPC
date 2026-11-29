@@ -60,7 +60,7 @@ You can [download](https://github.com/c4k3ss/GTA-VI-RPC/releases) the latest ver
 
 The layer names its window `<title> | VIctory <fps> fps <ms> ms/frame <draws> draws/frame`; the draw count tells menus from the world. For a known game build, a few values are read from the running process: the clock (day, month, year, hour, minute, second) and the camera position, at fixed offsets in the game's image. The offsets are keyed by the build's hash, which the layer puts in the image's module name, so other builds can be added in `src/title.rs`.
 
-The area comes from the HUD: the game keeps the last area label it showed in a text widget; the tool finds that widget once per game process (a sweep of the game's heap for the widget class's vtable, under a minute, on a thread of its own) and then reads its string every few seconds.
+The area comes from the HUD: when the game shows an area name it makes a text object for it (the name, then its font markup), owned by a string object a live widget points at; old labels lose that owner. The tool finds the heap region holding those objects once per game process (a sweep on a thread of its own, usually a few seconds) and reads it every tick for the live label. Until the game has shown an area once in a session there is nothing to read, so the presence says "Somewhere in Leonida" until the first border.
 
 The same exe contains the scanner that found those offsets (`vi-rpc clock`, `scan`, `snap`, `diff`, ...). The scripts in `tools/` drive it; `PLAN.md` has the notes.
 
