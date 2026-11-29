@@ -39,6 +39,44 @@ pub fn claim_instance() -> bool {
     }
 }
 
+const QUIT_EVENT: &str = "Local\\vi-rpc-quit\0";
+
+/// The quit event: another process (`--uninstall`) sets it to ask the running copy to leave.
+static QUIT_EVENT_HANDLE: AtomicIsize = AtomicIsize::new(0);
+
+/// Made by the running copy at start (manual-reset, unsignalled).
+pub fn make_quit_event() {
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    let name: Vec<u16> = QUIT_EVENT.encode_utf16().collect();
+    // SAFETY: a plain Win32 call with a static name; the handle lives as long as the process.
+    let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    QUIT_EVENT_HANDLE.store(h as isize, Ordering::SeqCst);
+}
+
+/// Whether someone asked this copy to quit.
+pub fn quit_requested() -> bool {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    let h = QUIT_EVENT_HANDLE.load(Ordering::SeqCst);
+    // SAFETY: a handle CreateEventW gave us, or 0 (then no wait).
+    h != 0 && unsafe { WaitForSingleObject(h as _, 0) } == WAIT_OBJECT_0
+}
+
+/// Asks the running copy, if any, to quit (sets its event).
+pub fn request_quit() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    let name: Vec<u16> = QUIT_EVENT.encode_utf16().collect();
+    // SAFETY: plain Win32 calls; the handle is closed here.
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if !h.is_null() {
+            SetEvent(h);
+            CloseHandle(h);
+        }
+    }
+}
+
 /// Lets go of the single-instance mutex (the updater, just before the new exe starts).
 pub fn release_instance() {
     let h = INSTANCE_MUTEX.swap(0, Ordering::SeqCst);

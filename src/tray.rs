@@ -180,12 +180,12 @@ pub fn run(start_hidden: bool) -> bool {
                 app::CHECK_NOW.store(true, Ordering::Relaxed);
             } else if ev.id == install.id() {
                 match crate::install::install_and_start() {
-                    Ok(()) if !crate::install::running_installed() => {
+                    Ok(true) => {
                         // the installed copy is up: this one leaves
                         app::STOP.store(true, Ordering::SeqCst);
                         return false;
                     }
-                    Ok(()) => install.set_enabled(false),
+                    Ok(false) => install.set_enabled(false),
                     Err(e) => crate::log::say(format!("vi-rpc: install failed ({e})")),
                 }
             } else if ev.id == about.id() {
@@ -194,6 +194,10 @@ pub fn run(start_hidden: bool) -> bool {
         }
         if app::STOP.load(Ordering::Relaxed) {
             return false;
+        }
+        if app::quit_requested() {
+            crate::log::say("vi-rpc: asked to quit (uninstall)");
+            return true;
         }
         let now = app::status();
         if now != tooltip {

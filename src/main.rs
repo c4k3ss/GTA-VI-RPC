@@ -93,16 +93,17 @@ fn main() {
         return;
     }
     log::open_file();
+    app::make_quit_event();
     // a plain double-click from somewhere else (not a layer's `--exit-with-game` bundle): offer the Start Menu
     // install once; when taken, the installed copy runs from here on
     if args.is_empty() && install::offer() {
         return;
     }
     if args.iter().any(|a| a == "--install") {
-        if let Err(e) = install::install_and_start() {
-            log::say(format!("vi-rpc: install failed ({e})"));
-        } else if !install::running_installed() {
-            return;
+        match install::install_and_start() {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => log::say(format!("vi-rpc: install failed ({e})")),
         }
     }
     let exe = std::env::current_exe().unwrap_or_default();

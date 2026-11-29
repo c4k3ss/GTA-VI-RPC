@@ -1,11 +1,18 @@
 //! Installing from the exe itself: a copy under `%LOCALAPPDATA%\Programs\GTA VI RPC`, a Start Menu shortcut and an
 //! entry in Settings > Apps (the HKCU Uninstall key) so it can be removed like any program. No installer file:
 //! the one download does it on request, and the auto-updater keeps the installed copy current in place.
-//! `--uninstall` undoes it (Settings > Apps runs that).
+//! `--uninstall` undoes it (Settings > Apps runs that): it asks the running copy to quit first.
+//!
+//! Paths never go into a script's text: PowerShell reads them from environment variables, so a folder name with
+//! quotes, `$` or `%` in it is just a name.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
+
+use crate::app;
 
 const NAME: &str = "GTA VI RPC";
 const EXE: &str = "vi-rpc.exe";
@@ -29,7 +36,7 @@ fn shortcut() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Microsoft").join("Windows").join("Start Menu").join("Programs").join(format!("{NAME}.lnk")))
 }
 
-fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+fn same_file(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
@@ -51,19 +58,23 @@ fn declined_marker() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("vi-rpc").join("no-install"))
 }
 
+fn ask(text: &str) -> bool {
+    let text = wide(text);
+    let caption = wide(NAME);
+    // SAFETY: NUL-terminated strings that outlive the call.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
+}
+
 /// On a first interactive start from somewhere else: offers the install once. Returns true when the installed
 /// copy was started and this process should exit.
 pub fn offer() -> bool {
     if running_installed() || is_installed() || declined_marker().is_some_and(|m| m.exists()) {
         return false;
     }
-    let text = wide(&format!(
+    let yes = ask(&format!(
         "Install {NAME} to your Start Menu?\n\nIt copies itself to %LOCALAPPDATA%\\Programs\\{NAME}, adds a Start Menu shortcut and an entry in Settings > Apps for removal. Updates keep the installed copy current.\n\nNo keeps it running from where it is (asked once; the tray menu can install later)."
     ));
-    let caption = wide(NAME);
-    // SAFETY: NUL-terminated strings that outlive the call.
-    let answer = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONQUESTION) };
-    if answer != IDYES {
+    if !yes {
         if let Some(m) = declined_marker() {
             if let Some(d) = m.parent() {
                 let _ = std::fs::create_dir_all(d);
@@ -73,7 +84,8 @@ pub fn offer() -> bool {
         return false;
     }
     match install_and_start() {
-        Ok(()) => true,
+        Ok(true) => true,
+        Ok(false) => false,
         Err(e) => {
             crate::log::say(format!("vi-rpc: install failed ({e}); running from here"));
             false
@@ -81,20 +93,35 @@ pub fn offer() -> bool {
     }
 }
 
-/// Copies this exe to the install folder, makes the shortcut and the Apps entry, starts the installed copy.
-pub fn install_and_start() -> Result<(), String> {
+/// Copies this exe to the install folder, makes the shortcut and the Apps entry, and starts the installed copy
+/// with this process's arguments. Returns whether the installed copy was started (so this one should exit).
+/// Holds the swap lock, so it never interleaves with an update's exe swap.
+pub fn install_and_start() -> Result<bool, String> {
+    let _swap = app::SWAP.lock().unwrap_or_else(|e| e.into_inner());
+    if app::STOP.load(Ordering::SeqCst) {
+        return Err("stopping".to_string());
+    }
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = dir().ok_or("no %LOCALAPPDATA%")?;
     let target = dir.join(EXE);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    if !same_file(&me, &target) {
-        // an installed copy may be running: rename it aside first (Windows allows that), as the updater does
+    let here = same_file(&me, &target);
+    if !here {
+        // an installed copy may exist: rename it aside first (Windows allows that, even while it runs), and put
+        // it back if the copy fails
         let old = dir.join("vi-rpc.old.exe");
         let _ = std::fs::remove_file(&old);
-        if target.exists() {
+        let had_old = target.exists();
+        if had_old {
             std::fs::rename(&target, &old).map_err(|e| format!("could not replace the installed copy: {e}"))?;
         }
-        std::fs::copy(&me, &target).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::copy(&me, &target) {
+            let _ = std::fs::remove_file(&target);
+            if had_old {
+                let _ = std::fs::rename(&old, &target);
+            }
+            return Err(format!("copy failed: {e}"));
+        }
         // the config beside this exe, if any, goes along
         if let Ok(cfg) = std::fs::read(me.with_file_name("vi-rpc.toml")) {
             let _ = std::fs::write(dir.join("vi-rpc.toml"), cfg);
@@ -103,35 +130,54 @@ pub fn install_and_start() -> Result<(), String> {
     make_shortcut(&target)?;
     register(&target)?;
     crate::log::say(format!("vi-rpc: installed to {}", dir.display()));
-    if !same_file(&me, &target) {
-        crate::app::release_instance();
-        std::process::Command::new(&target).spawn().map_err(|e| format!("the installed copy did not start: {e}"))?;
+    if here {
+        return Ok(false);
+    }
+    // hand over: let go of the single-instance mutex, start the installed copy with the same arguments; if it
+    // does not start, take the mutex back and go on from here
+    app::release_instance();
+    match std::process::Command::new(&target).args(std::env::args().skip(1)).spawn() {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            if !app::claim_instance() {
+                app::STOP.store(true, Ordering::SeqCst);
+            }
+            Err(format!("the installed copy did not start: {e}"))
+        }
+    }
+}
+
+/// Runs a PowerShell one-liner (part of every Windows) with values passed as environment variables.
+fn powershell(script: &str, env: &[(&str, &Path)]) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().map_err(|e| format!("powershell: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(())
 }
 
-/// The Start Menu shortcut, through the shell's COM object via PowerShell (part of every Windows).
-fn make_shortcut(target: &std::path::Path) -> Result<(), String> {
+/// The Start Menu shortcut, through the shell's COM object.
+fn make_shortcut(target: &Path) -> Result<(), String> {
     let lnk = shortcut().ok_or("no %APPDATA%")?;
-    let script = format!(
-        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath = '{}'; $s.WorkingDirectory = '{}'; $s.IconLocation = '{},0'; $s.Description = 'Discord Rich Presence for GTA VI'; $s.Save()",
-        lnk.to_string_lossy().replace('\'', "''"),
-        target.to_string_lossy().replace('\'', "''"),
-        target.parent().map(|p| p.to_string_lossy().replace('\'', "''")).unwrap_or_default(),
-        target.to_string_lossy().replace('\'', "''"),
-    );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
-        .output()
-        .map_err(|e| format!("powershell: {e}"))?;
-    if !out.status.success() || !lnk.is_file() {
-        return Err(format!("the shortcut was not made: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let dir = target.parent().ok_or("no folder")?.to_path_buf();
+    powershell(
+        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:VI_RPC_LNK); $s.TargetPath = $env:VI_RPC_EXE; $s.WorkingDirectory = $env:VI_RPC_DIR; $s.IconLocation = $env:VI_RPC_EXE + ',0'; $s.Description = 'Discord Rich Presence for GTA VI'; $s.Save()",
+        &[("VI_RPC_LNK", &lnk), ("VI_RPC_EXE", target), ("VI_RPC_DIR", &dir)],
+    )
+    .map_err(|e| format!("the shortcut was not made: {e}"))?;
+    if !lnk.is_file() {
+        return Err("the shortcut was not made".to_string());
     }
     Ok(())
 }
 
 /// The Settings > Apps entry (HKCU, so no elevation).
-fn register(target: &std::path::Path) -> Result<(), String> {
+fn register(target: &Path) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ};
     let size_kb = std::fs::metadata(target).map(|m| (m.len() / 1024) as u32).unwrap_or(0);
     let exe = target.to_string_lossy().to_string();
@@ -143,8 +189,8 @@ fn register(target: &std::path::Path) -> Result<(), String> {
         ("DisplayIcon", exe.clone()),
         ("InstallLocation", dir),
         ("UninstallString", format!("\"{exe}\" --uninstall")),
-        ("URLInfoAbout", crate::app::REPO_URL.to_string()),
-        ("HelpLink", crate::app::REPO_URL.to_string()),
+        ("URLInfoAbout", app::REPO_URL.to_string()),
+        ("HelpLink", app::REPO_URL.to_string()),
     ];
     let key_name = wide(UNINSTALL_KEY);
     // SAFETY: NUL-terminated names and value buffers whose byte lengths are passed.
@@ -165,14 +211,21 @@ fn register(target: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes the shortcut, the Apps entry, the Run entry and the install folder (this exe included, after exit).
+/// Removes the shortcut, the Apps entry, the Run entry and the install folder. A running copy is asked to quit
+/// first (the quit event) and given a few seconds; the folder goes after this process has exited too, since
+/// this exe is usually the installed one.
 pub fn uninstall() {
     use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
-    let text = wide(&format!("Remove {NAME} from this PC?\n\nThe Start Menu shortcut, the Settings > Apps entry, the start-with-Windows setting and the program folder go; the log and settings under %LOCALAPPDATA%\\vi-rpc stay."));
-    let caption = wide(NAME);
-    // SAFETY: NUL-terminated strings that outlive the call.
-    if unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONQUESTION) } != IDYES {
+    if !ask(&format!("Remove {NAME} from this PC?\n\nThe Start Menu shortcut, the Settings > Apps entry, the start-with-Windows setting and the program folder go; the log and settings under %LOCALAPPDATA%\\vi-rpc stay.")) {
         return;
+    }
+    app::request_quit();
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(8) {
+        if app::claim_instance() {
+            break; // the running copy is gone (or there was none)
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
     if let Some(l) = shortcut() {
         let _ = std::fs::remove_file(l);
@@ -181,8 +234,12 @@ pub fn uninstall() {
     // SAFETY: a NUL-terminated key name.
     unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(UNINSTALL_KEY).as_ptr()) };
     if let Some(dir) = dir() {
-        // this exe cannot delete itself while it runs: a detached shell removes the folder after a pause
-        let script = format!("timeout /t 2 /nobreak >nul & rmdir /s /q \"{}\"", dir.display());
-        let _ = std::process::Command::new("cmd").args(["/c", &script]).spawn();
+        // this exe cannot delete itself while it runs: a detached PowerShell removes the folder after a pause,
+        // retrying while the exe is still locked
+        let script = "Start-Sleep -Seconds 2; for ($i = 0; $i -lt 20; $i++) { try { Remove-Item -LiteralPath $env:VI_RPC_DIR -Recurse -Force -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 500 } }";
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .env("VI_RPC_DIR", &dir)
+            .spawn();
     }
 }
