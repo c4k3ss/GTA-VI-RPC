@@ -16,6 +16,7 @@ use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
 use serde::Deserialize;
 
 mod app;
+mod install;
 mod layer;
 mod log;
 mod scan;
@@ -71,6 +72,7 @@ fn main() {
         Some("diff") => return scan::diff(&args[1..]),
         Some("boxes") => return scan::boxes(&args[1..]),
         Some("udiff") => return scan::udiff(&args[1..]),
+        Some("--uninstall") => return install::uninstall(),
         _ => {}
     }
     let exit_with_game = args.iter().any(|a| a == "--exit-with-game");
@@ -91,6 +93,18 @@ fn main() {
         return;
     }
     log::open_file();
+    // a plain double-click from somewhere else (not a layer's `--exit-with-game` bundle): offer the Start Menu
+    // install once; when taken, the installed copy runs from here on
+    if args.is_empty() && install::offer() {
+        return;
+    }
+    if args.iter().any(|a| a == "--install") {
+        if let Err(e) = install::install_and_start() {
+            log::say(format!("vi-rpc: install failed ({e})"));
+        } else if !install::running_installed() {
+            return;
+        }
+    }
     let exe = std::env::current_exe().unwrap_or_default();
     let cfg_path = exe.with_file_name("vi-rpc.toml");
     let cfg: Config = match std::fs::read_to_string(&cfg_path) {

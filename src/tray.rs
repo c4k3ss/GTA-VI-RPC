@@ -126,9 +126,10 @@ pub fn run(start_hidden: bool) -> bool {
     let toggle = MenuItem::new(if visible { "Hide console" } else { "Show console" }, true, None);
     let check = MenuItem::new("Check for updates", true, None);
     let about = MenuItem::new(format!("About GTA VI RPC {}", crate::update::VERSION), true, None);
+    let install = MenuItem::new("Install to Start Menu...", !crate::install::running_installed(), None);
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
-    let _ = menu.append_items(&[&pause, &autostart, &PredefinedMenuItem::separator(), &toggle, &check, &about, &PredefinedMenuItem::separator(), &quit]);
+    let _ = menu.append_items(&[&pause, &autostart, &PredefinedMenuItem::separator(), &toggle, &check, &about, &install, &PredefinedMenuItem::separator(), &quit]);
     let icon = Icon::from_resource(1, None).ok();
     let mut builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(format!("GTA VI RPC {}", crate::update::VERSION));
     if let Some(i) = icon {
@@ -177,6 +178,16 @@ pub fn run(start_hidden: bool) -> bool {
                 }
             } else if ev.id == check.id() {
                 app::CHECK_NOW.store(true, Ordering::Relaxed);
+            } else if ev.id == install.id() {
+                match crate::install::install_and_start() {
+                    Ok(()) if !crate::install::running_installed() => {
+                        // the installed copy is up: this one leaves
+                        app::STOP.store(true, Ordering::SeqCst);
+                        return false;
+                    }
+                    Ok(()) => install.set_enabled(false),
+                    Err(e) => crate::log::say(format!("vi-rpc: install failed ({e})")),
+                }
             } else if ev.id == about.id() {
                 open_url(app::REPO_URL);
             }

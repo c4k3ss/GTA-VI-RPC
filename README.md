@@ -33,6 +33,7 @@
 * **Auto-update** - Fetches new releases itself (on start, every six hours, or from the tray), checks their size and SHA-256 against GitHub, and keeps the previous exe as `vi-rpc.old.exe` until the new one has run for two minutes
 * **Logging** - What it does goes to `%LOCALAPPDATA%\vi-rpc\vi-rpc.log` and to the console the tray can show
 * **Lightweight** - One small exe, nothing to configure, no runtime to install
+* **Installs itself** - Optional: a Start Menu shortcut and a Settings > Apps entry from the exe itself, no installer download
 
 ## Upcoming
 
@@ -41,7 +42,7 @@
 
 ## How To Use
 
-Run `vi-rpc.exe`, play... done! It sits in the system tray; right-click the icon for **Pause presence**, **Start with Windows**, **Show console**, **Check for updates**, **About** and **Quit**. Hover it to see what is being shown. Start it before or after the game; the presence appears once the game runs and clears when it closes. No account, no setup: the Discord application is the project's own.
+Run `vi-rpc.exe`, play... done! The first start offers to install it (a copy under `%LOCALAPPDATA%\Programs\GTA VI RPC`, a Start Menu shortcut, an entry in Settings > Apps to remove it); say no and it runs from where it is, and the tray menu can install it later. It sits in the system tray; right-click the icon for **Pause presence**, **Start with Windows**, **Show console**, **Check for updates**, **About** and **Quit**. Hover it to see what is being shown. Start it before or after the game; the presence appears once the game runs and clears when it closes. No account, no setup: the Discord application is the project's own.
 
 > **Note**
 > A layer's launcher can start it for you: add `start "" "C:\path\to\vi-rpc.exe" --exit-with-game` above the `victory.exe run ...` line; with that flag it quits when the game does.
