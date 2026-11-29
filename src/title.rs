@@ -25,6 +25,10 @@ pub const LAYOUTS: &[Layout] = &[Layout { image_hash: "b99f876b74d4a77f", clock:
 
 /// The heap region holding the HUD's label objects, per game process, kept across ticks.
 static HUD_LABEL: std::sync::Mutex<Option<HudSearch>> = std::sync::Mutex::new(None);
+/// The region's bytes, read every tick into the same buffer.
+static REGION_BUF: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+/// The area shown last, to keep showing it when several labels are live.
+static LAST_AREA: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 struct HudSearch {
     /// (pid, image base): a new game process starts over
@@ -35,36 +39,30 @@ struct HudSearch {
 #[derive(Clone)]
 enum Search {
     Searching(std::sync::Arc<()>),
-    /// (base, size) of the region to read every tick
-    Found((usize, usize)),
+    /// (base, size) of the region to read every tick, and how many ticks in a row found no label there
+    Found((usize, usize), u32),
     NotFound(Instant),
 }
 
 impl HudSearch {
     fn finish(&mut self, token: &std::sync::Arc<()>, found: Option<(usize, usize)>) {
         if matches!(&self.state, Search::Searching(current) if std::sync::Arc::ptr_eq(current, token)) {
-            self.state = match found { Some(r) => Search::Found(r), None => Search::NotFound(Instant::now()) };
+            self.state = match found { Some(r) => Search::Found(r, 0), None => Search::NotFound(Instant::now()) };
         }
     }
 }
 
-fn invalidate_region(st: &mut Option<HudSearch>, key: (u32, usize), region: (usize, usize)) {
-    if st.as_ref().is_some_and(|h| h.key == key && matches!(h.state, Search::Found(r) if r == region)) {
-        *st = None;
-    }
-}
-
-/// Sweeps the title's private heap regions (64 MiB to 1 GiB, above 4 GB, biggest first, two minutes at most)
-/// for the one where [`label_in`] finds a live area label.
+/// Sweeps the title's private heap regions (64 MiB to 512 MiB, above 4 GB, biggest first, two minutes at most)
+/// for the one where [`labels_in`] finds a live area label.
 fn find_hud_region(t: &Target) -> Option<(usize, usize)> {
     let t0 = Instant::now();
     let mut found = None;
-    for (base, size) in t.regions(usize::MAX).into_iter().filter(|(b, s)| *b >= 0x1_0000_0000 && (64 << 20..=1 << 30).contains(s)) {
+    for (base, size) in t.regions(usize::MAX).into_iter().filter(|(b, s)| *b >= 0x1_0000_0000 && (64 << 20..=512 << 20).contains(s)) {
         if t0.elapsed() > Duration::from_secs(120) {
             break;
         }
         let mut buf = vec![0u8; size];
-        if t.read(base, &mut buf) == size && label_in(&buf, base).is_some() {
+        if t.read(base, &mut buf) == size && !labels_in(&buf, base).is_empty() {
             found = Some((base, size));
             break;
         }
@@ -76,12 +74,18 @@ fn find_hud_region(t: &Target) -> Option<(usize, usize)> {
     found
 }
 
-/// The live area label in a heap region's bytes (`base` is the region's address): a UTF-16 string of 2 to 40
-/// name characters at a 16-byte aligned place, NUL-padded, followed by the `$fon` markup tag, whose address is
-/// held by a `{chars, len, cap}` string object that something else in the region points at. Labels the HUD has
-/// let go of keep their text for a while but lose that owner. The first such label wins.
-pub fn label_in(buf: &[u8], base: usize) -> Option<String> {
+/// The live area labels in a heap region's bytes (`base` is the region's address), in memory order: a UTF-16
+/// string of 2 to 40 name characters at a 16-byte aligned place, NUL-padded, followed by the `$fon` markup
+/// tag, whose address is held by a `{chars, len, cap}` string object that something else in the region points
+/// at. Labels the HUD has let go of keep their text for a while but lose that owner. The cost is bounded:
+/// at most `MAX_LABELS` candidates, then two linear passes over the buffer with small lookup sets.
+pub fn labels_in(buf: &[u8], base: usize) -> Vec<String> {
+    const MAX_LABELS: usize = 64;
+    let mut cands: Vec<(usize, String)> = Vec::new();
     for tag in memchr::memmem::find_iter(buf, b"$fon") {
+        if cands.len() >= MAX_LABELS {
+            break;
+        }
         // back over the NUL padding, then over the UTF-16 characters
         let mut p = tag;
         while p >= 2 && buf[p - 2] == 0 && buf[p - 1] == 0 {
@@ -98,22 +102,56 @@ pub fn label_in(buf: &[u8], base: usize) -> Option<String> {
         let ok = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
             && name.chars().all(|c| c.is_ascii_alphanumeric() || " '.&-".contains(c))
             && !name.ends_with(' ');
-        if !ok {
-            continue;
-        }
-        // its owner chain: a string object {chars = here, len, cap}, and a pointer to that object
-        let here = ((base + p) as u64).to_le_bytes();
-        let owned = memchr::memmem::find_iter(buf, &here).filter(|w| (base + w) % 8 == 0).any(|w| {
-            let len = buf.get(w + 8..w + 16).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-            let cap = buf.get(w + 16..w + 24).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-            let object = ((base + w) as u64).to_le_bytes();
-            (1..=64).contains(&len) && cap >= len && cap <= 512 && memchr::memmem::find_iter(buf, &object).any(|o| (base + o) % 8 == 0)
-        });
-        if owned {
-            return Some(name);
+        if ok {
+            cands.push((base + p, name));
         }
     }
-    None
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    let in_region = |v: u64| (v as usize) >= base && (v as usize) < base + buf.len();
+    let qword = |at: usize| buf.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    // pass 1: string objects {chars = a candidate's text, len, cap}
+    let texts: std::collections::HashMap<u64, usize> = cands.iter().enumerate().map(|(i, (at, _))| (*at as u64, i)).collect();
+    let mut objects: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for w in (0..buf.len().saturating_sub(24)).step_by(8) {
+        let Some(chars) = qword(w) else { break };
+        if let Some(&i) = texts.get(&chars) {
+            let (len, cap) = (qword(w + 8).unwrap_or(0), qword(w + 16).unwrap_or(0));
+            if (1..=64).contains(&len) && cap >= len && cap <= 512 {
+                objects.insert((base + w) as u64, i);
+            }
+        }
+    }
+    if objects.is_empty() {
+        return Vec::new();
+    }
+    // pass 2: pointers to those objects
+    let mut owned = vec![false; cands.len()];
+    for o in (0..buf.len().saturating_sub(8)).step_by(8) {
+        let Some(v) = qword(o) else { break };
+        if in_region(v) {
+            if let Some(&i) = objects.get(&v) {
+                owned[i] = true;
+            }
+        }
+    }
+    cands.into_iter().zip(owned).filter(|(_, o)| *o).map(|((_, n), _)| n).collect()
+}
+
+/// The one live label: with several (nothing in the bytes says which is the area), the one shown before
+/// stays, else the first; the choice is logged once.
+pub fn label_in(buf: &[u8], base: usize, previous: Option<&str>) -> Option<String> {
+    let all = labels_in(buf, base);
+    if all.len() > 1 {
+        if let Some(p) = previous {
+            if let Some(same) = all.iter().find(|n| n.as_str() == p) {
+                return Some(same.clone());
+            }
+        }
+        crate::log::say(format!("GTA VI RPC: several live HUD labels ({}); showing the first", all.join(", ")));
+    }
+    all.into_iter().next()
 }
 
 
@@ -183,7 +221,7 @@ impl Title {
             let mut st = HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner());
             match &*st {
                 Some(h) if h.key == key => match h.state.clone() {
-                    Search::Found(region) => Some(region),
+                    Search::Found(region, _) => Some(region),
                     Search::Searching(_) => return None,
                     Search::NotFound(when) if when.elapsed() < Duration::from_secs(90) => return None,
                     Search::NotFound(_) => None,
@@ -210,13 +248,32 @@ impl Title {
             })
         }?;
         let (base, size) = region;
-        let mut buf = vec![0u8; size];
-        if self.target.read(base, &mut buf) != size {
-            // the region is gone (a reload): look again
-            invalidate_region(&mut HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner()), key, region);
-            return None;
+        let mut buf = REGION_BUF.lock().unwrap_or_else(|e| e.into_inner());
+        buf.resize(size, 0);
+        let t0 = Instant::now();
+        let read = self.target.read(base, &mut buf) == size;
+        let previous = LAST_AREA.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let found = if read { label_in(&buf, base, previous.as_deref()) } else { None };
+        if t0.elapsed() > Duration::from_secs(2) {
+            crate::log::say(format!("GTA VI RPC: reading the HUD's region took {:.1} s", t0.elapsed().as_secs_f32()));
         }
-        label_in(&buf, base)
+        let mut st = HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner());
+        match (&found, st.as_mut()) {
+            (Some(name), _) => {
+                *LAST_AREA.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
+            }
+            (None, Some(h)) if h.key == key => {
+                // the region is gone, or has had no label for a while (a reload moved the HUD): look again
+                let stale = !read || matches!(h.state, Search::Found(_, misses) if misses >= 20);
+                if stale {
+                    *st = None;
+                } else if let Search::Found(_, misses) = &mut h.state {
+                    *misses += 1;
+                }
+            }
+            _ => {}
+        }
+        found
     }
 
     pub fn clock(&self) -> Option<Clock> {
@@ -269,7 +326,7 @@ mod tests {
         assert!(matches!(h.state, Search::NotFound(when) if when.elapsed() < Duration::from_secs(90)));
         h.state = Search::Searching(current.clone());
         h.finish(&current, Some((0x3000, 16)));
-        assert!(matches!(h.state, Search::Found((0x3000, 16))));
+        assert!(matches!(h.state, Search::Found((0x3000, 16), 0)));
     }
 
     /// A region with two labels: a stale one (no owner) and the live one (string object + a pointer to it).
@@ -291,13 +348,23 @@ mod tests {
         buf[0x208..0x210].copy_from_slice(&7u64.to_le_bytes());
         buf[0x210..0x218].copy_from_slice(&7u64.to_le_bytes());
         buf[0x300..0x308].copy_from_slice(&((base + 0x200) as u64).to_le_bytes());
-        assert_eq!(label_in(&buf, base).as_deref(), Some("Hamlet"));
-        // the owner goes: no live label
-        buf[0x300..0x308].fill(0);
-        assert_eq!(label_in(&buf, base), None);
+        assert_eq!(labels_in(&buf, base), vec!["Hamlet".to_string()]);
+        assert_eq!(label_in(&buf, base, None).as_deref(), Some("Hamlet"));
+        // a second live label: the one shown before stays
+        put_label(&mut buf, 0x180, "Vice City");
+        buf[0x220..0x228].copy_from_slice(&((base + 0x180) as u64).to_le_bytes());
+        buf[0x228..0x230].copy_from_slice(&10u64.to_le_bytes());
+        buf[0x230..0x238].copy_from_slice(&10u64.to_le_bytes());
+        buf[0x308..0x310].copy_from_slice(&((base + 0x220) as u64).to_le_bytes());
+        assert_eq!(labels_in(&buf, base), vec!["Hamlet".to_string(), "Vice City".to_string()]);
+        assert_eq!(label_in(&buf, base, Some("Vice City")).as_deref(), Some("Vice City"));
+        assert_eq!(label_in(&buf, base, Some("Nowhere")).as_deref(), Some("Hamlet"));
+        // the owners go: no live label
+        buf[0x300..0x310].fill(0);
+        assert!(labels_in(&buf, base).is_empty());
         // garbage before the tag is not a name
         put_label(&mut buf, 0x380, "x1");
-        assert_eq!(label_in(&buf, base), None);
+        assert!(labels_in(&buf, base).is_empty());
     }
 
     #[test]
