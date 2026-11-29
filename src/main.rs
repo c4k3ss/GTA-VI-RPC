@@ -66,6 +66,9 @@ fn main() {
         Some("snap") => return scan::snap(&args[1..]),
         Some("dump") => return scan::dump(&args[1..]),
         Some("pages") => return scan::pages(&args[1..]),
+        Some("watch") => return scan::watch(&args[1..]),
+        Some("regions") => return scan::regions_cmd(&args[1..]),
+        Some("ptrs") => return scan::ptrs_cmd(&args[1..]),
         Some("pdiff") => return scan::pdiff(&args[1..]),
         Some("cand") => return scan::cand(&args[1..]),
         Some("cdiff") => return scan::cdiff(&args[1..]),
@@ -236,6 +239,11 @@ fn presence(cfg: Config, exit_with_game: bool) {
                     let title = if scene == layer::Scene::World { title::Title::attach(f.pid) } else { None };
                     let clock = title.as_ref().and_then(|t| t.clock());
                     let camera = title.as_ref().and_then(|t| t.camera());
+                    // the area the HUD last named; the layer's state.json wins when it says more
+                    let mut told = told;
+                    if told.area.is_none() {
+                        told.area = title.as_ref().and_then(|t| t.area());
+                    }
                     // the coordinates stay out of the presence (they are logged below for debugging) until the
                     // place name is read from the title
                     let place = told.place_line().unwrap_or_else(|| "Somewhere in Leonida".to_string());

@@ -13,13 +13,23 @@ pub struct Layout {
     /// The camera's view-projection matrix, 16 f32 row-major; the world position is `-t * inv(R)` with
     /// `R` the top-left 3x3 and `t` the first three of the last row (checked by a walk due north: +146 on Y).
     pub camera: usize,
+    /// The vtable (image offset) of the HUD widget class whose instance holds the area label: a record
+    /// `{flags, vtable, count=2, 0, marker, ...}` with, at +0x38 from the vtable slot, a pointer to a
+    /// `{chars, len, cap}` UTF-16 string that is the last area name the HUD showed ("Hamlet"). Found on
+    /// 2026-11-29 by watching the heap for the label as it appeared (`vi-rpc watch`), then the pointers to it.
+    pub label_vtable: usize,
+    /// The low 48 bits of that record's marker word (+0x18 from the vtable slot).
+    pub label_marker: u64,
 }
 
 /// Grand Theft Auto VI, Xbox Series build 1.0.2.1 (`game_scarlett_master.exe`). The clock block was found on
 /// 2026-11-26 by narrowing a scan of the image's data with the in-game time (`vi-rpc clock --image`): at
 /// `+0x74df88c` day, month, year; `+0x74df898` hour, minute, second; then ms of the day, minute of the day and
 /// the hour as a float.
-pub const LAYOUTS: &[Layout] = &[Layout { image_hash: "b99f876b74d4a77f", clock: 0x74df88c, camera: 0x74def10 }];
+pub const LAYOUTS: &[Layout] = &[Layout { image_hash: "b99f876b74d4a77f", clock: 0x74df88c, camera: 0x74def10, label_vtable: 0x9e30150, label_marker: 0x0000_0000_1030_0200 }];
+
+/// The HUD label record found for a process, kept across ticks (the search is a sweep of the heap).
+static HUD_LABEL: std::sync::Mutex<Option<(u32, usize)>> = std::sync::Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Clock {
@@ -52,6 +62,7 @@ pub struct Title {
     target: Target,
     base: usize,
     layout: &'static Layout,
+    pid: u32,
 }
 
 impl Title {
@@ -61,7 +72,7 @@ impl Title {
         let img = target.image()?;
         let hash = img.name.strip_prefix("victory-image-")?.strip_suffix(".dll")?;
         let layout = LAYOUTS.iter().find(|l| l.image_hash == hash)?;
-        Some(Title { base: img.base, target, layout })
+        Some(Title { base: img.base, target, layout, pid })
     }
 
     /// The camera's position in the world (Rage axes: X east, Y north, Z up), in metres.
@@ -72,6 +83,90 @@ impl Title {
         }
         let m: Vec<f32> = buf.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         camera_position(&m)
+    }
+
+    /// The last area name the HUD showed ("Hamlet"), from the label widget's string. The widget is looked for
+    /// once per game process (a sweep of the big heap regions for its vtable, a minute at most) and kept.
+    pub fn area(&self) -> Option<String> {
+        let record = self.hud_label_record()?;
+        self.read_label(record).or_else(|| {
+            // the widget went away (a reload): look again next time
+            *HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            None
+        })
+    }
+
+    fn read_label(&self, record: usize) -> Option<String> {
+        let mut q = [0u8; 8];
+        if self.target.read(record + 0x38, &mut q) != 8 {
+            return None;
+        }
+        let s = u64::from_le_bytes(q) as usize;
+        if s < 0x1_0000_0000 {
+            return None;
+        }
+        let mut w = [0u8; 24];
+        if self.target.read(s, &mut w) != 24 {
+            return None;
+        }
+        let p = u64::from_le_bytes(w[..8].try_into().unwrap()) as usize;
+        let len = u64::from_le_bytes(w[8..16].try_into().unwrap()) as usize;
+        let cap = u64::from_le_bytes(w[16..].try_into().unwrap()) as usize;
+        if p < 0x1_0000_0000 || !(1..64).contains(&len) || cap < len || cap > 512 {
+            return None;
+        }
+        let mut text = vec![0u8; len * 2];
+        if self.target.read(p, &mut text) != text.len() {
+            return None;
+        }
+        let units: Vec<u16> = text.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let name: String = char::decode_utf16(units.into_iter()).map(|r| r.unwrap_or('?')).collect::<String>().trim_end_matches('\0').to_string();
+        let ok = (2..=40).contains(&name.chars().count()) && name.chars().all(|c| c.is_ascii_graphic() || c == ' ' || c.is_alphabetic());
+        ok.then_some(name)
+    }
+
+    fn hud_label_record(&self) -> Option<usize> {
+        if let Some((pid, at)) = *HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner()) {
+            if pid == self.pid {
+                return Some(at);
+            }
+        }
+        let vtable = ((self.base + self.layout.label_vtable) as u64).to_le_bytes();
+        let t0 = std::time::Instant::now();
+        let mut buf = vec![0u8; 32 << 20];
+        let mut found = None;
+        // the title's heap: big private regions above 4 GB, biggest first (regions() sorts them so)
+        'regions: for (base, size) in self.target.regions(usize::MAX).into_iter().filter(|(b, s)| *b >= 0x1_0000_0000 && (64 << 20..=4 << 30).contains(s)) {
+            let mut off = 0;
+            while off < size {
+                if t0.elapsed() > std::time::Duration::from_secs(120) {
+                    break 'regions;
+                }
+                let want = buf.len().min(size - off);
+                let n = self.target.read(base + off, &mut buf[..want]);
+                if n > 0 {
+                    for p in crate::scan::find_all(&buf[..n], &vtable) {
+                        if p % 8 != 0 || p + 0x40 > n {
+                            continue;
+                        }
+                        let at = base + off + p;
+                        let count = u64::from_le_bytes(buf[p + 8..p + 16].try_into().unwrap());
+                        let marker = u64::from_le_bytes(buf[p + 0x18..p + 0x20].try_into().unwrap()) & 0x0000_ffff_ffff_ffff;
+                        if count == 2 && marker == self.layout.label_marker {
+                            found = Some(at);
+                            break 'regions;
+                        }
+                    }
+                }
+                off += want;
+            }
+        }
+        crate::log::say(match found {
+            Some(at) => format!("vi-rpc: the HUD's area label widget is at {at:#x} ({:.0} s to find)", t0.elapsed().as_secs_f32()),
+            None => format!("vi-rpc: the HUD's area label widget was not found ({:.0} s)", t0.elapsed().as_secs_f32()),
+        });
+        *HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner()) = found.map(|at| (self.pid, at));
+        found
     }
 
     pub fn clock(&self) -> Option<Clock> {

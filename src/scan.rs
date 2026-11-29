@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::CStr;
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -169,7 +170,7 @@ impl Target {
     }
 }
 
-fn find_all(hay: &[u8], needle: &[u8]) -> Vec<usize> {
+pub(crate) fn find_all(hay: &[u8], needle: &[u8]) -> Vec<usize> {
     if needle.is_empty() {
         return Vec::new();
     }
@@ -778,6 +779,217 @@ pub fn cdiff(args: &[String]) {
     println!("saved {}", out_dir.join("cdiff.txt").display());
 }
 
+/// `vi-rpc watch [<hex lo> <hex hi>] [--names <file>] [--catches <n>]`: polls a range of the game's memory (the
+/// title heap where the HUD's text objects live, 0x920000000..0x950000000 by default) several times a second for
+/// a small-string object (15 chars inline, length byte 0x80|len at +15) holding one of the names in the file
+/// (`names.txt` beside the exe, one per line: the text DB's street and area names). Each new catch is printed
+/// and logged to watch.txt with the time; its page is saved to watch-<n>.bin, and the heap 0x900000000..
+/// 0xa00000000 is searched at once for pointers to the object (its owner), printed and logged too. Stops after
+/// `--catches` catches (default 6) or Ctrl-C.
+pub fn watch(args: &[String]) {
+    let out_dir = std::env::current_exe().unwrap_or_default().with_file_name("");
+    let mut lo = 0x9_2000_0000usize;
+    let mut hi = 0x9_5000_0000usize;
+    let mut names_file = out_dir.join("names.txt");
+    let mut catches_wanted = 6usize;
+    let mut pos: Vec<&String> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--names" => names_file = std::path::PathBuf::from(it.next().expect("a file")),
+            "--catches" => catches_wanted = it.next().and_then(|v| v.parse().ok()).expect("a number"),
+            _ => pos.push(a),
+        }
+    }
+    if pos.len() >= 2 {
+        lo = usize::from_str_radix(pos[0].trim_start_matches("0x"), 16).expect("hex lo");
+        hi = usize::from_str_radix(pos[1].trim_start_matches("0x"), 16).expect("hex hi");
+    }
+    let names16: Vec<(Vec<u8>, String)> = std::fs::read_to_string(&names_file)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| l.len() >= 4)
+        .map(|l| (l.encode_utf16().flat_map(|u| u.to_le_bytes()).collect(), l.to_string()))
+        .collect();
+    let names: std::collections::HashSet<Vec<u8>> = std::fs::read_to_string(&names_file)
+        .unwrap_or_else(|e| { eprintln!("{}: {e}", names_file.display()); std::process::exit(1) })
+        .lines()
+        .map(|l| l.trim().as_bytes().to_vec())
+        .filter(|n| (3..=15).contains(&n.len()))
+        .collect();
+    let Some(t) = Target::open("victory.exe") else {
+        eprintln!("vi-rpc: victory.exe is not running");
+        std::process::exit(1);
+    };
+    let spans0: Vec<(usize, usize)> = t.regions(usize::MAX).into_iter().filter(|(b, s)| b + s > lo && *b < hi).collect();
+    println!("watch {lo:#x}..{hi:#x}: {} names, every ~200 ms; {} mapped regions, {} MiB in range; drive across an area or street border",
+        names.len(), spans0.len(), spans0.iter().map(|(b, s)| (b + s).min(hi) - (*b).max(lo)).sum::<usize>() >> 20);
+    let log_path = out_dir.join("watch.txt");
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).ok();
+    let mut seen: std::collections::HashSet<(usize, Vec<u8>)> = std::collections::HashSet::new();
+    let mut buf = vec![0u8; CHUNK];
+    let mut catches = 0usize;
+    let started = Instant::now();
+    let mut polls = 0usize;
+    while catches < catches_wanted {
+        polls += 1;
+        // only the mapped parts of the range: a chunk that touches an unmapped page reads nothing at all
+        let spans: Vec<(usize, usize)> = t.regions(usize::MAX).into_iter()
+            .filter(|(b, s)| b + s > lo && *b < hi)
+            .map(|(b, s)| (b.max(lo), (b + s).min(hi)))
+            .collect();
+        let mut bytes_read = 0usize;
+        for (start, end) in spans {
+        let mut addr = start;
+        while addr < end {
+            let want = CHUNK.min(end - addr);
+            let n = t.read(addr, &mut buf[..want]);
+            bytes_read += n;
+            if n > 0 {
+                let chunk = &buf[..n];
+                let mut off = 0;
+                while off + 16 <= chunk.len() {
+                    let len_byte = chunk[off + 15];
+                    if (0x83..=0x8f).contains(&len_byte) {
+                        let len = (len_byte & 0x7f) as usize;
+                        let s = &chunk[off..off + len];
+                        if chunk[off + len..off + 15].iter().all(|&b| b == 0) && names.contains(s) {
+                            let key = (addr + off, s.to_vec());
+                            // the first poll is the baseline: the text DB's own copies of the names live here
+                            // too; only what appears LATER is a label the HUD made
+                            if polls == 1 {
+                                seen.insert(key);
+                            } else if seen.insert(key) {
+                                catches += 1;
+                                let name = String::from_utf8_lossy(s).into_owned();
+                                let at = addr + off;
+                                let line = format!("[{:>6.1}s] catch {catches}: {name:?} at {at:#x} (poll {polls})", started.elapsed().as_secs_f32());
+                                println!("{line}");
+                                if let Some(l) = log.as_mut() { let _ = writeln!(l, "{line}"); }
+                                // the page, for later
+                                let page_base = at & !0xfff;
+                                let mut page = vec![0u8; 4096];
+                                if t.read(page_base, &mut page) == 4096 {
+                                    let _ = std::fs::write(out_dir.join(format!("watch-{catches}.bin")), &page);
+                                }
+                                // who points at it, right now
+                                let owners = pointers_to(&t, at as u64, 0x9_0000_0000, 0xa_0000_0000);
+                                let oline = format!("    pointers to {at:#x} in the heap: {}", if owners.is_empty() { "none".to_string() } else { owners.iter().map(|o| format!("{o:#x}")).collect::<Vec<_>>().join(" ") });
+                                println!("{oline}");
+                                if let Some(l) = log.as_mut() { let _ = writeln!(l, "{oline}"); }
+                                // and who points at the owners (one hop), so a fixed place can be found later
+                                for o in owners.iter().take(8) {
+                                    let up = pointers_to(&t, (*o & !0x3f) as u64, 0x9_0000_0000, 0xa_0000_0000);
+                                    let uline = format!("      pointers to the owner's block {:#x}: {}", *o & !0x3f, if up.is_empty() { "none".to_string() } else { up.iter().take(12).map(|u| format!("{u:#x}")).collect::<Vec<_>>().join(" ") });
+                                    println!("{uline}");
+                                    if let Some(l) = log.as_mut() { let _ = writeln!(l, "{uline}"); }
+                                }
+                                if catches >= catches_wanted { break; }
+                            }
+                        }
+                    }
+                    off += 16;
+                }
+                // the same names as UTF-16, anywhere in the chunk
+                for (needle, name) in &names16 {
+                    for p in find_all(chunk, needle) {
+                        let at = addr + p;
+                        // a whole word: not preceded by a UTF-16 letter
+                        if p >= 2 && chunk[p - 1] == 0 && chunk[p - 2].is_ascii_alphanumeric() { continue; }
+                        let key = (at, needle.clone());
+                        if polls == 1 {
+                            seen.insert(key);
+                        } else if seen.insert(key) {
+                            catches += 1;
+                            let line = format!("[{:>6.1}s] catch {catches}: {name:?} (UTF-16) at {at:#x} (poll {polls})", started.elapsed().as_secs_f32());
+                            println!("{line}");
+                            if let Some(l) = log.as_mut() { let _ = writeln!(l, "{line}"); }
+                            let page_base = at & !0xfff;
+                            let mut page = vec![0u8; 4096];
+                            if t.read(page_base, &mut page) == 4096 {
+                                let _ = std::fs::write(out_dir.join(format!("watch-{catches}.bin")), &page);
+                            }
+                            for probe in [at as u64, (at as u64) & !0xf] {
+                                let owners = pointers_to(&t, probe, lo, hi);
+                                let oline = format!("    pointers to {probe:#x}: {}", if owners.is_empty() { "none".to_string() } else { owners.iter().take(12).map(|o| format!("{o:#x}")).collect::<Vec<_>>().join(" ") });
+                                println!("{oline}");
+                                if let Some(l) = log.as_mut() { let _ = writeln!(l, "{oline}"); }
+                            }
+                        }
+                    }
+                }
+            }
+            addr += want;
+        }
+        }
+        if polls == 1 {
+            println!("  baseline: {} name objects already there ({} MiB read)", seen.len(), bytes_read >> 20);
+        }
+        if polls % 20 == 0 {
+            println!("  ... {polls} polls, {catches} catches, {:.0}s, {} MiB per poll", started.elapsed().as_secs_f32(), bytes_read >> 20);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    println!("saved {}", log_path.display());
+}
+
+/// `vi-rpc ptrs <hex value> [<hex lo> <hex hi>]`: every 8-byte aligned place holding the value (a pointer).
+pub fn ptrs_cmd(args: &[String]) {
+    let value = u64::from_str_radix(args.first().expect("value").trim_start_matches("0x"), 16).expect("hex");
+    let lo = args.get(1).map(|a| usize::from_str_radix(a.trim_start_matches("0x"), 16).expect("hex lo")).unwrap_or(0);
+    let hi = args.get(2).map(|a| usize::from_str_radix(a.trim_start_matches("0x"), 16).expect("hex hi")).unwrap_or(0x7fff_ffff_ffff);
+    let Some(t) = Target::open("victory.exe") else { eprintln!("not running"); std::process::exit(1) };
+    let hits = pointers_to(&t, value, lo, hi);
+    println!("{} places hold {value:#x}", hits.len());
+    for h in hits.iter().take(60) { println!("  {h:#x} ({})", t.owner(*h)); }
+}
+
+/// Every 8-byte aligned place in [lo, hi) holding `value` (a pointer), over the readable regions there.
+fn pointers_to(t: &Target, value: u64, lo: usize, hi: usize) -> Vec<usize> {
+    let needle = value.to_le_bytes();
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; CHUNK];
+    for (base, size) in t.regions(4 << 30) {
+        if base + size <= lo || base >= hi { continue; }
+        let start = base.max(lo);
+        let end = (base + size).min(hi);
+        let mut addr = start;
+        while addr < end {
+            let want = CHUNK.min(end - addr);
+            let n = t.read(addr, &mut buf[..want]);
+            if n > 0 {
+                for p in find_all(&buf[..n], &needle) {
+                    if (addr + p) % 8 == 0 { out.push(addr + p); }
+                }
+            }
+            addr += want;
+        }
+    }
+    out
+}
+
+/// `vi-rpc regions <hex lo> <hex hi>`: the raw memory map of the game in a range (base, size, state, protect, type).
+pub fn regions_cmd(args: &[String]) {
+    let lo = usize::from_str_radix(args.first().expect("lo").trim_start_matches("0x"), 16).unwrap();
+    let hi = usize::from_str_radix(args.get(1).expect("hi").trim_start_matches("0x"), 16).unwrap();
+    let Some(t) = Target::open("victory.exe") else { eprintln!("not running"); std::process::exit(1) };
+    let mut addr = lo;
+    let mut n_out = 0;
+    while addr < hi && n_out < 400 {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: query of another process's address space into a local structure.
+        let n = unsafe { VirtualQueryEx(t.handle, addr as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if n == 0 { println!("query failed at {addr:#x} (error {})", unsafe { windows_sys::Win32::Foundation::GetLastError() }); break; }
+        let base = mbi.BaseAddress as usize;
+        if mbi.State == MEM_COMMIT && mbi.RegionSize >= (16 << 20) {
+            println!("{base:#x} +{:#x} ({} MiB) protect={:#x} type={:#x}", mbi.RegionSize, mbi.RegionSize >> 20, mbi.Protect, mbi.Type);
+            n_out += 1;
+        }
+        addr = base + mbi.RegionSize;
+    }
+}
+
 pub fn snap(args: &[String]) {
     let out_dir = std::env::current_exe().unwrap_or_default().with_file_name("");
     match args.first().map(String::as_str) {
@@ -872,7 +1084,8 @@ pub fn boxes(args: &[String]) {
         while i + 32 <= chunk.len() {
             let (ax, ay) = (f(chunk, i), f(chunk, i + 4));
             if ax.is_finite() && ay.is_finite() && ax <= px && ay <= py && ax > -20000.0 && ay > -20000.0 {
-                for (stride, tag) in [(12usize, 3usize), (16, 4)] {
+                // vec2 boxes too (minx, miny, maxx, maxy): how a 2D zone rectangle would be kept
+                for (stride, tag) in [(8usize, 2usize), (12, 3), (16, 4)] {
                     if i + stride + 12 > chunk.len() {
                         continue;
                     }
