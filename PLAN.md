@@ -92,3 +92,8 @@ So: details = "Playing Story Mode" (or the mission's name while on one), state =
   the camera) found only the world spatial tree. Next tries: 2D boxes (minx,miny,maxx,maxy) and int16 boxes;
   records that hold a zone INDEX rather than the hash (index = position in the sorted lowercase table); or the
   HUD route (live watcher on the transient label, see above).
+- 2026-11-29, 2D box probe (`boxes` now also takes vec2 boxes): 49,780 raw hits around the camera on Sunbelt Hwy,
+  1,006 after a strict filter (real corners, 50..3000 m), 749 distinct. All are spatial-tree nodes (min/max +
+  child pointers, 0x1d09b3b0-style) and streaming cells (512 m / 128 m squares); none carries a zone hash.
+  The irregular repeated boxes (1007x1019 m, 2714x2763 m) are tree nodes too. Conclusion: zone geometry is not
+  a hash-tagged box; it is polygons or index-keyed. The HUD live watcher is the surer route now.
