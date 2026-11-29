@@ -39,11 +39,25 @@ struct HudSearch {
     state: Search,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Search {
-    Searching,
+    Searching(std::sync::Arc<()>),
     Found(usize),
     NotFound(Instant),
+}
+
+impl HudSearch {
+    fn finish(&mut self, token: &std::sync::Arc<()>, found: Option<usize>) {
+        if matches!(&self.state, Search::Searching(current) if std::sync::Arc::ptr_eq(current, token)) {
+            self.state = match found { Some(at) => Search::Found(at), None => Search::NotFound(Instant::now()) };
+        }
+    }
+}
+
+fn invalidate_label(st: &mut Option<HudSearch>, key: (u32, usize), record: usize) {
+    if st.as_ref().is_some_and(|h| h.key == key && matches!(h.state, Search::Found(at) if at == record)) {
+        *st = None;
+    }
 }
 
 /// Whether 32 bytes at a vtable slot are the label widget's record: the vtable, count 2 at +8, the marker's low
@@ -93,7 +107,7 @@ fn find_hud_label(t: &Target, base: usize, layout: &'static Layout) -> Option<us
         }
     }
     let probe = Title { target: Target::open_pid(t_pid(t))?, base, layout, pid: t_pid(t) };
-    let found = matches.iter().copied().find(|&at| probe.read_label(at).is_some()).or_else(|| matches.first().copied());
+    let found = matches.iter().copied().find(|&at| probe.is_label_record(at) && probe.read_label(at).is_some()).or_else(|| matches.first().copied());
     crate::log::say(match found {
         Some(at) => format!("GTA VI RPC: the HUD's area label widget is at {at:#x} ({} candidates, {:.0} s)", matches.len(), t0.elapsed().as_secs_f32()),
         None => format!("GTA VI RPC: the HUD's area label widget was not found ({:.0} s); trying again in five minutes", t0.elapsed().as_secs_f32()),
@@ -146,7 +160,7 @@ impl Title {
         let img = target.image()?;
         let hash = img.name.strip_prefix("victory-image-")?.strip_suffix(".dll")?;
         let layout = LAYOUTS.iter().find(|l| l.image_hash == hash)?;
-        Some(Title { base: img.base, target, layout, pid })
+        Some(Title { base: img.base, pid: target.pid, target, layout })
     }
 
     /// The camera's position in the world (Rage axes: X east, Y north, Z up), in metres.
@@ -168,9 +182,9 @@ impl Title {
         let record = {
             let mut st = HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner());
             match &*st {
-                Some(h) if h.key == key => match h.state {
+                Some(h) if h.key == key => match h.state.clone() {
                     Search::Found(at) => Some(at),
-                    Search::Searching => return None,
+                    Search::Searching(_) => return None,
                     Search::NotFound(when) if when.elapsed() < Duration::from_secs(300) => return None,
                     Search::NotFound(_) => None,
                 },
@@ -178,21 +192,26 @@ impl Title {
             }
             .or_else(|| {
                 // not searched yet for this process (or due again): start the sweep and answer later
-                *st = Some(HudSearch { key, state: Search::Searching });
+                let token = std::sync::Arc::new(());
+                *st = Some(HudSearch { key, state: Search::Searching(token.clone()) });
                 let (pid, base, layout) = (self.pid, self.base, self.layout);
-                std::thread::spawn(move || {
-                    let found = Target::open_pid(pid).and_then(|t| find_hud_label(&t, base, layout));
+                let spawned = std::thread::Builder::new().spawn(move || {
+                    // A failed sweep must leave Searching even if it unwinds.
+                    let found = std::panic::catch_unwind(|| Target::open_pid(pid).and_then(|t| find_hud_label(&t, base, layout))).ok().flatten();
                     let mut st = HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.as_ref().is_some_and(|h| h.key == key) {
-                        *st = Some(HudSearch { key, state: match found { Some(at) => Search::Found(at), None => Search::NotFound(Instant::now()) } });
+                    if let Some(h) = st.as_mut().filter(|h| h.key == key) {
+                        h.finish(&token, found);
                     }
                 });
+                if spawned.is_err() {
+                    *st = Some(HudSearch { key, state: Search::NotFound(Instant::now()) });
+                }
                 None
             })
         }?;
         if !self.is_label_record(record) {
             // the widget went away (a reload) and its memory is something else now: look again
-            *HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            invalidate_label(&mut HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner()), key, record);
             return None;
         }
         self.read_label(record)
@@ -276,6 +295,80 @@ pub fn camera_position(m: &[f32]) -> Option<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_current_worker_can_finish_a_search() {
+        let old = std::sync::Arc::new(());
+        let current = std::sync::Arc::new(());
+        let mut h = HudSearch { key: (7, 0x1000), state: Search::Searching(current.clone()) };
+        h.finish(&old, Some(0x2000));
+        assert!(matches!(&h.state, Search::Searching(token) if std::sync::Arc::ptr_eq(token, &current)));
+        h.finish(&current, None);
+        assert!(matches!(h.state, Search::NotFound(when) if when.elapsed() < Duration::from_secs(300)));
+        h.finish(&old, Some(0x2000));
+        assert!(matches!(h.state, Search::NotFound(_)));
+        h.state = Search::Searching(current.clone());
+        h.finish(&current, Some(0x3000));
+        assert!(matches!(h.state, Search::Found(0x3000)));
+    }
+
+    #[test]
+    fn invalidation_preserves_a_replacement_cache_or_search() {
+        let key = (7, 0x1000);
+        let mut st = Some(HudSearch { key, state: Search::Found(0x2000) });
+        invalidate_label(&mut st, (8, 0x1000), 0x2000);
+        assert!(st.is_some());
+        invalidate_label(&mut st, key, 0x3000);
+        assert!(st.is_some());
+        invalidate_label(&mut st, key, 0x2000);
+        assert!(st.is_none());
+        st = Some(HudSearch { key, state: Search::Searching(std::sync::Arc::new(())) });
+        invalidate_label(&mut st, key, 0x2000);
+        assert!(matches!(st.unwrap().state, Search::Searching(_)));
+    }
+
+    #[test]
+    fn record_requires_all_fields_but_ignores_marker_high_bits() {
+        let mut rec = [0u8; 0x20];
+        let vtable = 0x1234_5678u64;
+        let marker = LAYOUTS[0].label_marker;
+        rec[..8].copy_from_slice(&vtable.to_le_bytes());
+        rec[8..16].copy_from_slice(&2u64.to_le_bytes());
+        rec[0x18..].copy_from_slice(&(marker | 0xabcd_0000_0000_0000).to_le_bytes());
+        assert!(record_matches(&rec, vtable, marker));
+        assert!(!record_matches(&rec[..31], vtable, marker));
+        assert!(!record_matches(&rec, vtable + 1, marker));
+        assert!(!record_matches(&rec, vtable, marker + 1));
+        rec[8] = 3;
+        assert!(!record_matches(&rec, vtable, marker));
+    }
+
+    #[test]
+    fn label_reads_validate_utf16_and_names_from_process_memory() {
+        let pid = std::process::id();
+        let title = Title { target: Target::open_pid(pid).unwrap(), base: 0, layout: &LAYOUTS[0], pid };
+        let read = |units: &[u16]| {
+            let header = [units.as_ptr() as u64, units.len() as u64, units.len() as u64];
+            let mut record = [0u64; 8];
+            record[0] = title.layout.label_vtable as u64;
+            record[1] = 2;
+            record[3] = title.layout.label_marker;
+            record[7] = header.as_ptr() as u64;
+            let at = record.as_ptr() as usize;
+            assert!(title.is_label_record(at));
+            title.read_label(at)
+        };
+        for name in ["Hamlet", "St. John's - A&B", "São Paulo", "A1", &"A".repeat(40)] {
+            assert_eq!(read(&name.encode_utf16().collect::<Vec<_>>()).as_deref(), Some(name));
+        }
+        assert_eq!(read(&"  Hamlet \0".encode_utf16().collect::<Vec<_>>()).as_deref(), Some("Hamlet"));
+        for name in ["A", "123", "---", "A/B", "A\0B", "A\nB", &"A".repeat(41)] {
+            assert!(read(&name.encode_utf16().collect::<Vec<_>>()).is_none(), "{name:?}");
+        }
+        // Previously a malformed surrogate became '?' and could pass the name filter.
+        assert!(read(&[b'A' as u16, 0xd800, b'B' as u16]).is_none());
+        assert!(read(&[b'A' as u16, 0xdc00, b'B' as u16]).is_none());
+    }
 
     #[test]
     fn twelve_hour_text() {
