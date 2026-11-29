@@ -221,11 +221,20 @@ pub fn uninstall() {
     }
     app::request_quit();
     let t0 = Instant::now();
+    let mut alone = false;
     while t0.elapsed() < Duration::from_secs(8) {
         if app::claim_instance() {
-            break; // the running copy is gone (or there was none)
+            alone = true; // the running copy is gone (or there was none)
+            break;
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+    if !alone {
+        let text = wide(&format!("{NAME} is still running and did not stop. Quit it from the tray, then remove it again."));
+        let caption = wide(NAME);
+        // SAFETY: NUL-terminated strings that outlive the call.
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0) };
+        return;
     }
     if let Some(l) = shortcut() {
         let _ = std::fs::remove_file(l);
@@ -237,9 +246,11 @@ pub fn uninstall() {
         // this exe cannot delete itself while it runs: a detached PowerShell removes the folder after a pause,
         // retrying while the exe is still locked
         let script = "Start-Sleep -Seconds 2; for ($i = 0; $i -lt 20; $i++) { try { Remove-Item -LiteralPath $env:VI_RPC_DIR -Recurse -Force -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 500 } }";
+        // (its working directory outside the folder: Windows keeps a process's current directory locked)
         let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", script])
             .env("VI_RPC_DIR", &dir)
+            .current_dir(std::env::temp_dir())
             .spawn();
     }
 }

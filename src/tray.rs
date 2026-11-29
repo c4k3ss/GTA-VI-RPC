@@ -141,6 +141,10 @@ pub fn run(start_hidden: bool) -> bool {
             crate::log::say(format!("vi-rpc: no tray icon ({e}); running with the console"));
             show_console(true);
             while !app::STOP.load(Ordering::Relaxed) {
+                if app::quit_requested() {
+                    crate::log::say("vi-rpc: asked to quit (uninstall)");
+                    return true;
+                }
                 std::thread::sleep(Duration::from_millis(500));
             }
             return false;
