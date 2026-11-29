@@ -25,6 +25,7 @@
 
 * **Works with every VIctory-based build** - VIctory, victory-fork, Belobug, DexNom, AvatarManz, CGBJ, Flamingo, VItoriaBr and their forks
 * **Live game state** - Menus, loading and the world, with the in-game clock read from the game itself
+* **Where you are** - The area the game's HUD last named ("Exploring Hamlet"), read from the game too
 * **Conditional** - Shows up when the game is running, clears when it closes
 * **Tray icon** - Lives in the system tray; its menu pauses the presence, starts it with Windows, shows the console, checks for updates
 * **Pause presence** - One click hides what you are doing without closing the tool
@@ -37,7 +38,7 @@
 
 ## Upcoming
 
-* Street and area from the game itself ("Standing near Port Gelhorn")
+* Street names ("Near Sunbelt Hwy, Key Lento")
 * Other layers (XCL) and other game builds
 
 ## How To Use
@@ -58,6 +59,8 @@ You can [download](https://github.com/c4k3ss/GTA-VI-RPC/releases) the latest ver
 ## How It Works
 
 The layer names its window `<title> | VIctory <fps> fps <ms> ms/frame <draws> draws/frame`; the draw count tells menus from the world. For a known game build, a few values are read from the running process: the clock (day, month, year, hour, minute, second) and the camera position, at fixed offsets in the game's image. The offsets are keyed by the build's hash, which the layer puts in the image's module name, so other builds can be added in `src/title.rs`.
+
+The area comes from the HUD: the game keeps the last area label it showed in a text widget; the tool finds that widget once per game process (a sweep of the game's heap for the widget class's vtable, under a minute, on a thread of its own) and then reads its string every few seconds.
 
 The same exe contains the scanner that found those offsets (`vi-rpc clock`, `scan`, `snap`, `diff`, ...). The scripts in `tools/` drive it; `PLAN.md` has the notes.
 

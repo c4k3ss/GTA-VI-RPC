@@ -97,3 +97,14 @@ So: details = "Playing Story Mode" (or the mission's name while on one), state =
   child pointers, 0x1d09b3b0-style) and streaming cells (512 m / 128 m squares); none carries a zone hash.
   The irregular repeated boxes (1007x1019 m, 2714x2763 m) are tree nodes too. Conclusion: zone geometry is not
   a hash-tagged box; it is polygons or index-keyed. The HUD live watcher is the surer route now.
+
+## Area SOLVED, 2026-11-29 evening (v0.3.0)
+
+`vi-rpc watch` (UTF-16 names over the title heap, baseline from the first poll) caught "Hamlet" as a UTF-16 text
+object; one pointer to it from a persistent HUD widget record: `{flags, vtable=image+0x9e30150, count=2, 0,
+marker (low 48 bits 0x10300200), ...}` with, at vtable+0x38, a pointer to a `{chars, len, cap}` UTF-16 string =
+the last area label shown. The record is found per process by sweeping the big private heap regions for the
+vtable (31 s here) and verified on every read. 55 objects share the vtable; only the widget has the marker +
+count 2 + a readable name. The ASCII small-string street names caught at the same time (0xd39..., pointed to from
+an array at 0xe155da...) are the minimap's road labels, not "current street": the street widget is still to find
+(same method: watch for the street label text when it appears on the HUD, then its owner).
