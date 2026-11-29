@@ -73,3 +73,22 @@ So: details = "Playing Story Mode" (or the mission's name while on one), state =
 - Next: a live watcher. Poll the allocator region (0x936b00000 +- a few MB) for any of the 615 table names;
   on a hit, scan the UI heap (0x93...-0x94...) for the pointer to that block; `chase` that owner to a fixed
   image offset. Read the string while shown, keep the last value. The area label should behave the same.
+
+## Zone data, 2026-11-29 session (game: VIctory-NVIDIA 829188e9, image b99f876b74d4a77f)
+
+- The game's zone/area key is `joaat(lowercase name without spaces)`: "keylento" 0x9d5d3256, "hamlet" 0x46fd1bd8,
+  "vicecity". A full-process `find` of 40 spellings of five area names gave 284 hits, 219 of them in one heap
+  region 0xd00000000..0xd40000000 (find-zones.txt).
+- What those hits are (all static, none follows the player):
+  - 0xd039be6ec..0xd039c5414: a hash map of (name hash -> other hash) pairs, 8-byte stride, mixed content
+    (Port Gellhorn/La Perle/Rockridge/Southside -> 0x7f2a03cf; Hamlet -> 0x530a87aa; "Final Chapter" x6 ->
+    0x09090002; "activity" entries). Looks like a generic string-id map, not a clean hierarchy.
+  - 0xd057d7c3c: pairs (small int or hash, group hash) with runs of "keylento" paired with 0x474ba0a6 /
+    0x3ac73d67 / 0x2836dad: ids tagged with a zone.
+  - 0xd14f995d4: 16-byte records {keylento, 1.0f, hash, kind} cycling four kinds: spawn-like entries.
+  - 0xe2506e230 / 0xe251ae760: isolated objects {ptr, 5, (2337,-1001,25), (2207,2171,25), keylento x2}: a placed
+    thing in Key Lento, constant while driving.
+- Not found yet: the zone GEOMETRY (polygons/boxes keyed by zone). The earlier `boxes` sweep (3D boxes holding
+  the camera) found only the world spatial tree. Next tries: 2D boxes (minx,miny,maxx,maxy) and int16 boxes;
+  records that hold a zone INDEX rather than the hash (index = position in the sorted lowercase table); or the
+  HUD route (live watcher on the transient label, see above).
