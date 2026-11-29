@@ -39,10 +39,12 @@ impl State {
         if let Some(a) = &self.area {
             where_.push(a.clone());
         }
+        // with a street: "near <street>, <area>"; with the area alone: "in <area>" ("Exploring Hamlet")
+        let (joiner, intro) = if self.street.is_some() { ("near", "Near") } else { ("in", "Exploring") };
         match (self.activity.as_deref(), where_.is_empty()) {
-            (Some(act), false) => Some(format!("{} near {}", capitalize(act), where_.join(", "))),
+            (Some(act), false) => Some(format!("{} {joiner} {}", capitalize(act), where_.join(", "))),
             (Some(act), true) => Some(capitalize(act)),
-            (None, false) => Some(format!("Near {}", where_.join(", "))),
+            (None, false) => Some(format!("{intro} {}", where_.join(", "))),
             (None, true) => None,
         }
     }
@@ -65,7 +67,9 @@ mod tests {
         let s: State = serde_json::from_str(r#"{"street":"Sunset Dr","area":"Key Lento","activity":"driving"}"#).unwrap();
         assert_eq!(s.place_line().as_deref(), Some("Driving near Sunset Dr, Key Lento"));
         let s: State = serde_json::from_str(r#"{"area":"Key Lento"}"#).unwrap();
-        assert_eq!(s.place_line().as_deref(), Some("Near Key Lento"));
+        assert_eq!(s.place_line().as_deref(), Some("Exploring Key Lento"));
+        let s: State = serde_json::from_str(r#"{"area":"Hamlet","activity":"driving"}"#).unwrap();
+        assert_eq!(s.place_line().as_deref(), Some("Driving in Hamlet"));
         let s: State = serde_json::from_str(r#"{"mission":"Gone Fishing"}"#).unwrap();
         assert_eq!(s.place_line(), None);
         assert_eq!(s.mission.as_deref(), Some("Gone Fishing"));

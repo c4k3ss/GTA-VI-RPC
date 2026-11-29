@@ -35,6 +35,7 @@ pub struct Module {
 pub struct Target {
     pub handle: HANDLE,
     pub modules: Vec<Module>,
+    pub pid: u32,
 }
 
 impl Drop for Target {
@@ -91,7 +92,7 @@ impl Target {
                 ok = Module32Next(snap, &mut m);
             }
             CloseHandle(snap);
-            Some(Target { handle, modules })
+            Some(Target { handle, modules, pid })
         }
     }
 
@@ -323,7 +324,7 @@ mod tests {
 /// the image holds at them. Repeat `--again` as the clock moves: survivors only ever shrink.
 pub fn find(args: &[String]) {
     let Some(t) = Target::open("victory.exe") else {
-        eprintln!("vi-rpc: victory.exe is not running");
+        eprintln!("GTA VI RPC: victory.exe is not running");
         std::process::exit(1);
     };
     let img = t.image().expect("the title image is not loaded");
@@ -393,7 +394,7 @@ pub fn find(args: &[String]) {
     let mut places: Vec<(usize, String)> = Vec::new();
     if again {
         if !full.exists() {
-            eprintln!("vi-rpc: no full scan saved yet ({}); run without --again first", full.display());
+            eprintln!("GTA VI RPC: no full scan saved yet ({}); run without --again first", full.display());
             std::process::exit(2);
         }
         // narrow the previous narrowing when there is one, so the passes accumulate
@@ -497,7 +498,7 @@ pub fn find(args: &[String]) {
 /// and saves them to chains.txt. One full sweep per hop, so a few minutes each; pause the game for it.
 pub fn chase(args: &[String]) {
     let Some(t) = Target::open("victory.exe") else {
-        eprintln!("vi-rpc: victory.exe is not running");
+        eprintln!("GTA VI RPC: victory.exe is not running");
         std::process::exit(1);
     };
     let img = t.image().expect("the title image is not loaded");
@@ -563,7 +564,7 @@ pub fn chase(args: &[String]) {
 /// as u32 and f32 columns, to see what the game keeps next to a clock field.
 pub fn peek(args: &[String]) {
     let Some(t) = Target::open("victory.exe") else {
-        eprintln!("vi-rpc: victory.exe is not running");
+        eprintln!("GTA VI RPC: victory.exe is not running");
         std::process::exit(1);
     };
     let out_dir = std::env::current_exe().unwrap_or_default().with_file_name("");
@@ -606,7 +607,7 @@ pub fn dump(args: &[String]) {
     let addr = usize::from_str_radix(addr.trim_start_matches("0x"), 16).expect("a hex address");
     let len = usize::from_str_radix(len.trim_start_matches("0x"), 16).expect("a hex length");
     let Some(t) = Target::open("victory.exe") else {
-        eprintln!("vi-rpc: victory.exe is not running");
+        eprintln!("GTA VI RPC: victory.exe is not running");
         std::process::exit(1);
     };
     let mut data = vec![0u8; len];
@@ -647,7 +648,7 @@ pub fn pages(args: &[String]) {
     };
     let out_dir = std::env::current_exe().unwrap_or_default().with_file_name("");
     let Some(t) = Target::open("victory.exe") else {
-        eprintln!("vi-rpc: victory.exe is not running");
+        eprintln!("GTA VI RPC: victory.exe is not running");
         std::process::exit(1);
     };
     let mut out: Vec<u8> = Vec::with_capacity(64 << 20);
@@ -696,7 +697,7 @@ pub fn pdiff(args: &[String]) {
 
 fn save_cand(out_dir: &std::path::Path, label: &str, addrs: &[u64]) {
     let Some(t) = Target::open("victory.exe") else {
-        eprintln!("vi-rpc: victory.exe is not running");
+        eprintln!("GTA VI RPC: victory.exe is not running");
         std::process::exit(1);
     };
     let mut out: Vec<u8> = Vec::with_capacity(addrs.len() * (8 + PAGE));
@@ -819,7 +820,7 @@ pub fn watch(args: &[String]) {
         .filter(|n| (3..=15).contains(&n.len()))
         .collect();
     let Some(t) = Target::open("victory.exe") else {
-        eprintln!("vi-rpc: victory.exe is not running");
+        eprintln!("GTA VI RPC: victory.exe is not running");
         std::process::exit(1);
     };
     let spans0: Vec<(usize, usize)> = t.regions(usize::MAX).into_iter().filter(|(b, s)| b + s > lo && *b < hi).collect();
@@ -995,7 +996,7 @@ pub fn snap(args: &[String]) {
     match args.first().map(String::as_str) {
         Some(label) if args.len() == 1 => {
             let Some(t) = Target::open("victory.exe") else {
-                eprintln!("vi-rpc: victory.exe is not running");
+                eprintln!("GTA VI RPC: victory.exe is not running");
                 std::process::exit(1);
             };
             let img = t.image().expect("the title image is not loaded");
@@ -1065,7 +1066,7 @@ pub fn diff(args: &[String]) {
 /// boxes.txt. A zone record array shows up as many hits with one stride.
 pub fn boxes(args: &[String]) {
     let Some(t) = Target::open("victory.exe") else {
-        eprintln!("vi-rpc: victory.exe is not running");
+        eprintln!("GTA VI RPC: victory.exe is not running");
         std::process::exit(1);
     };
     let out_dir = std::env::current_exe().unwrap_or_default().with_file_name("");

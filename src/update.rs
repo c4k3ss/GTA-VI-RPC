@@ -115,22 +115,22 @@ pub fn check_and_apply(manual: bool) -> bool {
         Ok(Some(r)) => r,
         Ok(None) => {
             if manual {
-                crate::log::say("vi-rpc: no release with vi-rpc.exe found");
+                crate::log::say("GTA VI RPC: no release with vi-rpc.exe found");
             }
             return false;
         }
         Err(e) => {
-            crate::log::say(format!("vi-rpc: update check failed ({e})"));
+            crate::log::say(format!("GTA VI RPC: update check failed ({e})"));
             return false;
         }
     };
     if !newer(&rel.tag, VERSION) {
         if manual {
-            crate::log::say(format!("vi-rpc: up to date ({VERSION}; latest release {})", rel.tag));
+            crate::log::say(format!("GTA VI RPC: up to date ({VERSION}; latest release {})", rel.tag));
         }
         return false;
     }
-    crate::log::say(format!("vi-rpc: version {} is out (this is {VERSION}); updating", rel.tag));
+    crate::log::say(format!("GTA VI RPC: version {} is out (this is {VERSION}); updating", rel.tag));
     let exe: PathBuf = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return false,
@@ -139,7 +139,7 @@ pub fn check_and_apply(manual: bool) -> bool {
     let old = exe.with_file_name("vi-rpc.old.exe");
     let downloaded = download(&rel.url, &fresh).and_then(|(n, sha)| verify(&rel, &fresh, n, &sha));
     if let Err(e) = downloaded {
-        crate::log::say(format!("vi-rpc: update not applied ({e}); keeping this version"));
+        crate::log::say(format!("GTA VI RPC: update not applied ({e}); keeping this version"));
         let _ = std::fs::remove_file(&fresh);
         return false;
     }
@@ -152,7 +152,7 @@ pub fn check_and_apply(manual: bool) -> bool {
     }
     let _ = std::fs::remove_file(&old);
     if let Err(e) = std::fs::rename(&exe, &old).and_then(|_| std::fs::rename(&fresh, &exe)) {
-        crate::log::say(format!("vi-rpc: could not swap the files ({e})"));
+        crate::log::say(format!("GTA VI RPC: could not swap the files ({e})"));
         let _ = std::fs::rename(&old, &exe);
         let _ = std::fs::remove_file(&fresh);
         return false;
@@ -161,7 +161,7 @@ pub fn check_and_apply(manual: bool) -> bool {
     app::release_instance();
     match std::process::Command::new(&exe).args(std::env::args().skip(1)).spawn() {
         Ok(_) => {
-            crate::log::say(format!("vi-rpc: updated to {}; restarting", rel.tag));
+            crate::log::say(format!("GTA VI RPC: updated to {}; restarting", rel.tag));
             true
         }
         Err(e) => {
@@ -169,9 +169,9 @@ pub fn check_and_apply(manual: bool) -> bool {
             let _ = std::fs::rename(&exe, &fresh);
             let _ = std::fs::rename(&old, &exe);
             let _ = std::fs::remove_file(&fresh);
-            crate::log::say(format!("vi-rpc: the new version did not start ({e}); restored this one"));
+            crate::log::say(format!("GTA VI RPC: the new version did not start ({e}); restored this one"));
             if !app::claim_instance() {
-                crate::log::say("vi-rpc: another copy took over meanwhile; stopping this one");
+                crate::log::say("GTA VI RPC: another copy took over meanwhile; stopping this one");
                 app::STOP.store(true, Ordering::SeqCst);
             }
             false

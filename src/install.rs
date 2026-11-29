@@ -87,7 +87,7 @@ pub fn offer() -> bool {
         Ok(true) => true,
         Ok(false) => false,
         Err(e) => {
-            crate::log::say(format!("vi-rpc: install failed ({e}); running from here"));
+            crate::log::say(format!("GTA VI RPC: install failed ({e}); running from here"));
             false
         }
     }
@@ -129,7 +129,7 @@ pub fn install_and_start() -> Result<bool, String> {
     }
     make_shortcut(&target)?;
     register(&target)?;
-    crate::log::say(format!("vi-rpc: installed to {}", dir.display()));
+    crate::log::say(format!("GTA VI RPC: installed to {}", dir.display()));
     if here {
         return Ok(false);
     }

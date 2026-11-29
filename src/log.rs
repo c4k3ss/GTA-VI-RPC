@@ -34,7 +34,7 @@ pub fn open_file() {
     }
     std::panic::set_hook(Box::new(|info| {
         // never wait for the log mutex here: the panicking thread may hold it
-        let line = format!("vi-rpc: PANIC {info}");
+        let line = format!("GTA VI RPC: PANIC {info}");
         let _ = writeln!(std::io::stderr(), "{line}");
         if let Some(p) = path() {
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {

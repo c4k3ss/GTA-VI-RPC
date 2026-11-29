@@ -92,7 +92,7 @@ fn main() {
                 MessageBoxW(std::ptr::null_mut(), message.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONINFORMATION);
             }
         }
-        log::say("vi-rpc: already running");
+        log::say("GTA VI RPC: already running");
         return;
     }
     log::open_file();
@@ -107,7 +107,7 @@ fn main() {
         match install::install_and_start() {
             Ok(true) => return,
             Ok(false) => {}
-            Err(e) => log::say(format!("vi-rpc: install failed ({e})")),
+            Err(e) => log::say(format!("GTA VI RPC: install failed ({e})")),
         }
     }
     let exe = std::env::current_exe().unwrap_or_default();
@@ -116,15 +116,15 @@ fn main() {
         Ok(text) => match toml::from_str(&text) {
             Ok(c) => c,
             Err(e) => {
-                log::say(format!("vi-rpc: {} is not valid; using the defaults ({e})", cfg_path.display()));
+                log::say(format!("GTA VI RPC: {} is not valid; using the defaults ({e})", cfg_path.display()));
                 Config::default()
             }
         },
         Err(_) => Config::default(),
     };
-    log::say(format!("vi-rpc {}", update::VERSION));
+    log::say(format!("GTA VI RPC {}", update::VERSION));
     if let Some(p) = log::path() {
-        log::say(format!("vi-rpc: log file {}", p.display()));
+        log::say(format!("GTA VI RPC: log file {}", p.display()));
     }
     let start_hidden = cfg.hide_console && !args.iter().any(|a| a == "--console");
     let worker = std::thread::spawn(move || {
@@ -143,7 +143,7 @@ fn main() {
         }
         // never cut an exe swap in half: the updater holds this lock from the first rename to the spawn
         let _swap = app::SWAP.lock().unwrap_or_else(|e| e.into_inner());
-        log::say("vi-rpc: quit from the tray");
+        log::say("GTA VI RPC: quit from the tray");
         std::process::exit(0);
     }
     let _ = worker.join();
@@ -194,7 +194,7 @@ fn presence(cfg: Config, exit_with_game: bool) {
         match frame {
             None => {
                 if client.is_some() {
-                    log::say(if paused { "vi-rpc: paused; clearing presence" } else { "vi-rpc: the game is gone; clearing presence" });
+                    log::say(if paused { "GTA VI RPC: paused; clearing presence" } else { "GTA VI RPC: the game is gone; clearing presence" });
                     if let Some(c) = client.as_mut() {
                         let _ = c.clear_activity();
                         let _ = c.close();
@@ -205,7 +205,7 @@ fn presence(cfg: Config, exit_with_game: bool) {
                 }
                 app::set_status(if paused { "Paused" } else { "Waiting for the game" });
                 if exit_with_game && seen_game && !paused {
-                    log::say("vi-rpc: exiting with the game (--exit-with-game)");
+                    log::say("GTA VI RPC: exiting with the game (--exit-with-game)");
                     bye(&mut client);
                     return;
                 }
@@ -216,12 +216,12 @@ fn presence(cfg: Config, exit_with_game: bool) {
                     let mut c = DiscordIpcClient::new(&cfg.app_id).expect("client");
                     match c.connect() {
                         Ok(()) => {
-                            log::say("vi-rpc: connected to Discord");
+                            log::say("GTA VI RPC: connected to Discord");
                             client = Some(c);
                             started = Some(Instant::now());
                         }
                         Err(e) => {
-                            log::say(format!("vi-rpc: Discord not reachable ({e}); retrying"));
+                            log::say(format!("GTA VI RPC: Discord not reachable ({e}); retrying"));
                             app::set_status("Game found, Discord not reachable");
                         }
                     }
@@ -253,7 +253,7 @@ fn presence(cfg: Config, exit_with_game: bool) {
                         None => f.state_for(scene),
                     };
                     if let Some(p) = camera {
-                        log::say(format!("vi-rpc: camera at ({:.1}, {:.1}, {:.1})", p[0], p[1], p[2]));
+                        log::say(format!("GTA VI RPC: camera at ({:.1}, {:.1}, {:.1})", p[0], p[1], p[2]));
                     }
                     let details = match (&told.mission, scene) {
                         (Some(m), layer::Scene::World) => m.clone(),
@@ -275,18 +275,18 @@ fn presence(cfg: Config, exit_with_game: bool) {
                     let sent = c.set_activity(act).and_then(|_| c.recv());
                     match sent {
                         Ok((_, reply)) if reply["evt"].as_str() == Some("ERROR") => {
-                            log::say(format!("vi-rpc: Discord rejected the presence: {}", reply["data"]["message"].as_str().unwrap_or("?")));
+                            log::say(format!("GTA VI RPC: Discord rejected the presence: {}", reply["data"]["message"].as_str().unwrap_or("?")));
                             app::set_status("Discord rejected the presence");
                         }
                         Ok(_) => {
                             if shown != last_shown {
-                                log::say(format!("vi-rpc: {shown}"));
+                                log::say(format!("GTA VI RPC: {shown}"));
                                 last_shown = shown;
                             }
                             app::set_status(format!("{details}\n{state}"));
                         }
                         Err(e) => {
-                            log::say(format!("vi-rpc: update failed ({e}); reconnecting"));
+                            log::say(format!("GTA VI RPC: update failed ({e}); reconnecting"));
                             client = None;
                             last_shown.clear();
                         }

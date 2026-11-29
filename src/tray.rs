@@ -138,11 +138,11 @@ pub fn run(start_hidden: bool) -> bool {
     let tray = match builder.build() {
         Ok(t) => t,
         Err(e) => {
-            crate::log::say(format!("vi-rpc: no tray icon ({e}); running with the console"));
+            crate::log::say(format!("GTA VI RPC: no tray icon ({e}); running with the console"));
             show_console(true);
             while !app::STOP.load(Ordering::Relaxed) {
                 if app::quit_requested() {
-                    crate::log::say("vi-rpc: asked to quit (uninstall)");
+                    crate::log::say("GTA VI RPC: asked to quit (uninstall)");
                     return true;
                 }
                 std::thread::sleep(Duration::from_millis(500));
@@ -171,13 +171,13 @@ pub fn run(start_hidden: bool) -> bool {
             } else if ev.id == pause.id() {
                 let on = pause.is_checked();
                 app::PAUSED.store(on, Ordering::Relaxed);
-                crate::log::say(if on { "vi-rpc: presence paused" } else { "vi-rpc: presence resumed" });
+                crate::log::say(if on { "GTA VI RPC: presence paused" } else { "GTA VI RPC: presence resumed" });
             } else if ev.id == autostart.id() {
                 let on = autostart.is_checked();
                 if set_start_with_windows(on) {
-                    crate::log::say(if on { "vi-rpc: will start with Windows" } else { "vi-rpc: will not start with Windows" });
+                    crate::log::say(if on { "GTA VI RPC: will start with Windows" } else { "GTA VI RPC: will not start with Windows" });
                 } else {
-                    crate::log::say("vi-rpc: could not change the Start with Windows setting");
+                    crate::log::say("GTA VI RPC: could not change the Start with Windows setting");
                     autostart.set_checked(!on);
                 }
             } else if ev.id == check.id() {
@@ -190,7 +190,7 @@ pub fn run(start_hidden: bool) -> bool {
                         return false;
                     }
                     Ok(false) => install.set_enabled(false),
-                    Err(e) => crate::log::say(format!("vi-rpc: install failed ({e})")),
+                    Err(e) => crate::log::say(format!("GTA VI RPC: install failed ({e})")),
                 }
             } else if ev.id == about.id() {
                 open_url(app::REPO_URL);
@@ -200,7 +200,7 @@ pub fn run(start_hidden: bool) -> bool {
             return false;
         }
         if app::quit_requested() {
-            crate::log::say("vi-rpc: asked to quit (uninstall)");
+            crate::log::say("GTA VI RPC: asked to quit (uninstall)");
             return true;
         }
         let now = app::status();

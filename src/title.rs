@@ -2,6 +2,8 @@
 //! (`victory-image-<hash>.dll`, the game's executable as the layer maps it), found with `vi-rpc clock`
 //! (see re/ and PLAN.md). Offsets are per game build; the image's name carries the build's hash.
 
+use std::time::{Duration, Instant};
+
 use crate::scan::Target;
 
 /// Where a build keeps things. Offsets are from the image's base.
@@ -28,8 +30,80 @@ pub struct Layout {
 /// the hour as a float.
 pub const LAYOUTS: &[Layout] = &[Layout { image_hash: "b99f876b74d4a77f", clock: 0x74df88c, camera: 0x74def10, label_vtable: 0x9e30150, label_marker: 0x0000_0000_1030_0200 }];
 
-/// The HUD label record found for a process, kept across ticks (the search is a sweep of the heap).
-static HUD_LABEL: std::sync::Mutex<Option<(u32, usize)>> = std::sync::Mutex::new(None);
+/// The HUD label widget's record for a process, kept across ticks (the search is a sweep of the heap).
+static HUD_LABEL: std::sync::Mutex<Option<HudSearch>> = std::sync::Mutex::new(None);
+
+struct HudSearch {
+    /// (pid, image base): a new game process starts over
+    key: (u32, usize),
+    state: Search,
+}
+
+#[derive(Clone, Copy)]
+enum Search {
+    Searching,
+    Found(usize),
+    NotFound(Instant),
+}
+
+/// Whether 32 bytes at a vtable slot are the label widget's record: the vtable, count 2 at +8, the marker's low
+/// 48 bits at +0x18.
+fn record_matches(rec: &[u8], vtable: u64, marker: u64) -> bool {
+    rec.len() >= 0x20
+        && u64::from_le_bytes(rec[..8].try_into().unwrap()) == vtable
+        && u64::from_le_bytes(rec[8..16].try_into().unwrap()) == 2
+        && u64::from_le_bytes(rec[0x18..0x20].try_into().unwrap()) & 0x0000_ffff_ffff_ffff == marker
+}
+
+/// Sweeps the title's heap (big private regions above 4 GB, biggest first, two minutes at most) for the label
+/// widget's records; of those, the one whose string reads as a name wins, else the first.
+fn find_hud_label(t: &Target, base: usize, layout: &'static Layout) -> Option<usize> {
+    let vtable = (base + layout.label_vtable) as u64;
+    let needle = vtable.to_le_bytes();
+    let t0 = Instant::now();
+    let mut buf = vec![0u8; 32 << 20];
+    let mut matches: Vec<usize> = Vec::new();
+    'regions: for (rbase, size) in t.regions(usize::MAX).into_iter().filter(|(b, s)| *b >= 0x1_0000_0000 && (64 << 20..=4 << 30).contains(s)) {
+        let mut off = 0;
+        while off < size {
+            if t0.elapsed() > Duration::from_secs(120) {
+                break 'regions;
+            }
+            let want = buf.len().min(size - off);
+            let n = t.read(rbase + off, &mut buf[..want]);
+            if n > 0 {
+                for p in crate::scan::find_all(&buf[..n], &needle) {
+                    if p % 8 != 0 {
+                        continue;
+                    }
+                    let at = rbase + off + p;
+                    // the record's fields, from the chunk when they are all in it, else read on their own
+                    let ok = if p + 0x20 <= n {
+                        record_matches(&buf[p..p + 0x20], vtable, layout.label_marker)
+                    } else {
+                        let mut rec = [0u8; 0x20];
+                        t.read(at, &mut rec) == rec.len() && record_matches(&rec, vtable, layout.label_marker)
+                    };
+                    if ok {
+                        matches.push(at);
+                    }
+                }
+            }
+            off += want;
+        }
+    }
+    let probe = Title { target: Target::open_pid(t_pid(t))?, base, layout, pid: t_pid(t) };
+    let found = matches.iter().copied().find(|&at| probe.read_label(at).is_some()).or_else(|| matches.first().copied());
+    crate::log::say(match found {
+        Some(at) => format!("GTA VI RPC: the HUD's area label widget is at {at:#x} ({} candidates, {:.0} s)", matches.len(), t0.elapsed().as_secs_f32()),
+        None => format!("GTA VI RPC: the HUD's area label widget was not found ({:.0} s); trying again in five minutes", t0.elapsed().as_secs_f32()),
+    });
+    found
+}
+
+fn t_pid(t: &Target) -> u32 {
+    t.pid
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Clock {
@@ -86,14 +160,51 @@ impl Title {
     }
 
     /// The last area name the HUD showed ("Hamlet"), from the label widget's string. The widget is looked for
-    /// once per game process (a sweep of the big heap regions for its vtable, a minute at most) and kept.
+    /// on a thread of its own, once per game process (a sweep of the big heap regions, a minute at most), and
+    /// kept; a miss is kept too and tried again after a while. Every read checks the record is still that
+    /// widget (vtable, count, marker) before trusting the string.
     pub fn area(&self) -> Option<String> {
-        let record = self.hud_label_record()?;
-        self.read_label(record).or_else(|| {
-            // the widget went away (a reload): look again next time
+        let key = (self.pid, self.base);
+        let record = {
+            let mut st = HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner());
+            match &*st {
+                Some(h) if h.key == key => match h.state {
+                    Search::Found(at) => Some(at),
+                    Search::Searching => return None,
+                    Search::NotFound(when) if when.elapsed() < Duration::from_secs(300) => return None,
+                    Search::NotFound(_) => None,
+                },
+                _ => None,
+            }
+            .or_else(|| {
+                // not searched yet for this process (or due again): start the sweep and answer later
+                *st = Some(HudSearch { key, state: Search::Searching });
+                let (pid, base, layout) = (self.pid, self.base, self.layout);
+                std::thread::spawn(move || {
+                    let found = Target::open_pid(pid).and_then(|t| find_hud_label(&t, base, layout));
+                    let mut st = HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.as_ref().is_some_and(|h| h.key == key) {
+                        *st = Some(HudSearch { key, state: match found { Some(at) => Search::Found(at), None => Search::NotFound(Instant::now()) } });
+                    }
+                });
+                None
+            })
+        }?;
+        if !self.is_label_record(record) {
+            // the widget went away (a reload) and its memory is something else now: look again
             *HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            None
-        })
+            return None;
+        }
+        self.read_label(record)
+    }
+
+    /// Whether the record at `at` is the label widget: the vtable, the count and the marker as found.
+    fn is_label_record(&self, at: usize) -> bool {
+        let mut rec = [0u8; 0x20];
+        if self.target.read(at, &mut rec) != rec.len() {
+            return false;
+        }
+        record_matches(&rec, (self.base + self.layout.label_vtable) as u64, self.layout.label_marker)
     }
 
     fn read_label(&self, record: usize) -> Option<String> {
@@ -120,53 +231,11 @@ impl Title {
             return None;
         }
         let units: Vec<u16> = text.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let name: String = char::decode_utf16(units.into_iter()).map(|r| r.unwrap_or('?')).collect::<String>().trim_end_matches('\0').to_string();
-        let ok = (2..=40).contains(&name.chars().count()) && name.chars().all(|c| c.is_ascii_graphic() || c == ' ' || c.is_alphabetic());
+        let name: String = char::decode_utf16(units.into_iter()).collect::<Result<String, _>>().ok()?.trim_end_matches('\0').trim().to_string();
+        let ok = (2..=40).contains(&name.chars().count())
+            && name.chars().all(|c| c.is_alphanumeric() || " '.-&".contains(c))
+            && name.chars().any(|c| c.is_alphabetic());
         ok.then_some(name)
-    }
-
-    fn hud_label_record(&self) -> Option<usize> {
-        if let Some((pid, at)) = *HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner()) {
-            if pid == self.pid {
-                return Some(at);
-            }
-        }
-        let vtable = ((self.base + self.layout.label_vtable) as u64).to_le_bytes();
-        let t0 = std::time::Instant::now();
-        let mut buf = vec![0u8; 32 << 20];
-        let mut found = None;
-        // the title's heap: big private regions above 4 GB, biggest first (regions() sorts them so)
-        'regions: for (base, size) in self.target.regions(usize::MAX).into_iter().filter(|(b, s)| *b >= 0x1_0000_0000 && (64 << 20..=4 << 30).contains(s)) {
-            let mut off = 0;
-            while off < size {
-                if t0.elapsed() > std::time::Duration::from_secs(120) {
-                    break 'regions;
-                }
-                let want = buf.len().min(size - off);
-                let n = self.target.read(base + off, &mut buf[..want]);
-                if n > 0 {
-                    for p in crate::scan::find_all(&buf[..n], &vtable) {
-                        if p % 8 != 0 || p + 0x40 > n {
-                            continue;
-                        }
-                        let at = base + off + p;
-                        let count = u64::from_le_bytes(buf[p + 8..p + 16].try_into().unwrap());
-                        let marker = u64::from_le_bytes(buf[p + 0x18..p + 0x20].try_into().unwrap()) & 0x0000_ffff_ffff_ffff;
-                        if count == 2 && marker == self.layout.label_marker {
-                            found = Some(at);
-                            break 'regions;
-                        }
-                    }
-                }
-                off += want;
-            }
-        }
-        crate::log::say(match found {
-            Some(at) => format!("vi-rpc: the HUD's area label widget is at {at:#x} ({:.0} s to find)", t0.elapsed().as_secs_f32()),
-            None => format!("vi-rpc: the HUD's area label widget was not found ({:.0} s)", t0.elapsed().as_secs_f32()),
-        });
-        *HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner()) = found.map(|at| (self.pid, at));
-        found
     }
 
     pub fn clock(&self) -> Option<Clock> {
