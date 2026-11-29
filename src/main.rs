@@ -99,7 +99,8 @@ fn main() {
     if args.is_empty() && install::offer() {
         return;
     }
-    if args.iter().any(|a| a == "--install") {
+    // (`--install` again in the installed copy, started with this process's arguments: nothing to do)
+    if args.iter().any(|a| a == "--install") && !install::running_installed() {
         match install::install_and_start() {
             Ok(true) => return,
             Ok(false) => {}
