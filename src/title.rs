@@ -117,9 +117,11 @@ pub fn labels_in(buf: &[u8], base: usize) -> Vec<String> {
             continue;
         }
         let name: String = buf[p..end].chunks_exact(2).map(|c| c[0] as char).collect();
+        // area names are title case ("Key Lento"); all-caps labels are the HUD's buttons ("RECENTER")
         let ok = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
             && name.chars().all(|c| c.is_ascii_alphanumeric() || " '.&-".contains(c))
-            && !name.ends_with(' ');
+            && !name.ends_with(' ')
+            && name.chars().any(|c| c.is_ascii_lowercase());
         if ok {
             cands.push((base + p, name));
         }
@@ -419,6 +421,10 @@ mod tests {
         assert!(labels_in(&buf, base).is_empty());
         // garbage before the tag is not a name
         put_label(&mut buf, 0x380, "x1");
+        assert!(labels_in(&buf, base).is_empty());
+        // an all-caps label is a button, not an area, even when owned
+        put_label(&mut buf, 0x100, "RECENT");
+        buf[0x300..0x308].copy_from_slice(&((base + 0x200) as u64).to_le_bytes());
         assert!(labels_in(&buf, base).is_empty());
     }
 
