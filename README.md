@@ -38,7 +38,7 @@
 
 ## Upcoming
 
-* Street names ("Near Sunbelt Hwy, Key Lento")
+* The area from the first moment of a session (today it appears once the game has shown an area name)
 * Other layers (XCL) and other game builds
 
 ## How To Use
@@ -68,7 +68,7 @@ The same exe contains the scanner that found those offsets (`vi-rpc clock`, `sca
 
 Three ways to support it, from nothing to full:
 
-1. **Bundle it.** Ship `vi-rpc.exe` next to your launcher and start it before the game: `start "" vi-rpc.exe --exit-with-game` in a batch file, or `Command::new("vi-rpc.exe").arg("--exit-with-game").spawn()` in Rust. It runs once at a time and quits with the game. It updates itself from this repository's releases, so you never rebuild for it. Make it opt-in or opt-out as you prefer.
+1. **Bundle it.** Ship `vi-rpc.exe` next to your launcher and start it before the game: `start "" vi-rpc.exe --exit-with-game --no-tray` in a batch file, or `Command::new("vi-rpc.exe").args(["--exit-with-game", "--no-tray"]).spawn()` in Rust. It runs once at a time and quits with the game; `--no-tray` keeps it invisible (no icon, no console, no install prompt), so your users see only your launcher. It updates itself from this repository's releases, so you never rebuild for it. Make it opt-in or opt-out as you prefer.
 2. **Keep the window title.** All the tool needs from the layer is the title `<name> | VIctory <fps> fps <ms> ms/frame <draws> draws/frame`. Keep that format and you are supported.
 3. **Tell it more.** Things the layer knows (the scene, the mission, the street) can go into `%LOCALAPPDATA%\vi-rpc\state.json`, rewritten whenever they change; the tool prefers that file over its own readings. Fields, all optional:
    ```json

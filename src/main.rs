@@ -133,7 +133,21 @@ fn main() {
         app::WORKER_DONE.store(true, Ordering::SeqCst);
     });
     // the tray runs here; the console starts hidden unless --console was given
-    let quit = tray::run(start_hidden);
+    // `--no-tray` (for a layer's bundle, with `--exit-with-game`): no icon, no console; the game's end or an
+    // uninstall ends it
+    let quit = if args.iter().any(|a| a == "--no-tray") {
+        let mut quit = false;
+        while !app::STOP.load(Ordering::Relaxed) {
+            if app::quit_requested() {
+                quit = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        quit
+    } else {
+        tray::run(start_hidden)
+    };
     if quit {
         app::STOP.store(true, Ordering::SeqCst);
         // give the presence thread a moment to clear Discord (it checks STOP every 250 ms)
