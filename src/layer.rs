@@ -47,12 +47,14 @@ impl Frame {
         }
     }
 
-    /// `Americas | VIctory 8 fps 129.9 ms/frame 7577 draws/frame`, or a fork's
-    /// `Americas | VIctory-NVIDIA 13 fps (frame gen 27 fps) 74.8 ms/frame 10214 draws/frame`.
+    /// `Americas | VIctory 8 fps 129.9 ms/frame 7577 draws/frame`, a fork's
+    /// `Americas | VIctory-NVIDIA 13 fps (frame gen 27 fps) 74.8 ms/frame 10214 draws/frame`, or a renamed
+    /// descendant's `Americas | larp 31 fps 32.3 ms/frame 3611 draws/frame`: the layer's name is whatever one
+    /// word follows the bar, and the frame rate follows it.
     pub fn parse(title: &str) -> Option<Frame> {
-        let (name, rest) = title.split_once(" | VIctory")?;
+        let (name, rest) = title.split_once(" | ")?;
         let mut words = rest.split_whitespace().peekable();
-        // the layer's own name may carry a suffix (`VIctory-NVIDIA`): the first word is it unless it is the number
+        // the layer's own name (`VIctory`, `VIctory-NVIDIA`, `larp`) is the first word, unless the number comes first
         if words.peek().is_some_and(|w| w.parse::<f32>().is_err()) {
             words.next();
         }
@@ -69,6 +71,7 @@ impl Frame {
         let ms: f32 = words.next()?.parse().ok()?;
         words.next().filter(|w| *w == "ms/frame")?;
         let draws: u32 = words.next()?.parse().ok()?;
+        words.next().filter(|w| *w == "draws/frame")?;
         Some(Frame { title: name.to_string(), fps, ms, draws, pid: 0 })
     }
 }
@@ -120,6 +123,11 @@ mod tests {
         let f = Frame::parse("Americas | VIctory-NVIDIA 13 fps (frame gen 27 fps) 74.8 ms/frame 10214 draws/frame").unwrap();
         assert_eq!((f.title.as_str(), f.fps, f.ms, f.draws), ("Americas", 13.0, 74.8, 10214));
         assert!(Frame::parse("Visual Studio Code").is_none());
+        let f = Frame::parse("Americas | larp 31 fps 32.3 ms/frame 3611 draws/frame").unwrap();
+        assert_eq!((f.title.as_str(), f.fps, f.ms, f.draws), ("Americas", 31.0, 32.3, 3611));
         assert!(Frame::parse("VIctory | VIctory notes").is_none());
+        assert!(Frame::parse("src | main.rs 3 lines").is_none());
+        assert!(Frame::parse("Profiler | Renderer 60 fps 16.7 ms/frame 120 samples").is_none());
+        assert!(Frame::parse("Profiler | Renderer 60 fps 16.7 ms/frame 120").is_none());
     }
 }

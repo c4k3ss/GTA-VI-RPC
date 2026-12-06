@@ -19,6 +19,7 @@ mod app;
 mod install;
 mod layer;
 mod log;
+mod names;
 mod scan;
 mod state;
 mod title;

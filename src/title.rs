@@ -70,20 +70,62 @@ fn update_region(st: &mut Option<HudSearch>, key: (u32, usize), region: (usize, 
 }
 
 /// Sweeps the title's private heap regions (64 MiB to 512 MiB, above 4 GB, biggest first, two minutes at most)
-/// for the one where [`labels_in`] finds a live area label.
-fn find_hud_region(t: &Target) -> Option<(usize, usize)> {
+/// for the one where [`labels_in`] finds a live label: a place label once the game's place names are known
+/// (`key`), any label before that.
+/// The most of a heap region read and kept at once. VIctory's HUD heap is a region of 64 to 512 MiB, read
+/// whole; larp keeps the title's heap in regions of a gigabyte and more, so those are looked through in
+/// windows of this size (overlapping, so a label and its owner near a boundary are seen together), and the
+/// window holding the labels is what is kept and read every tick.
+const WINDOW: usize = 256 << 20;
+const WINDOW_OVERLAP: usize = 16 << 20;
+
+/// The windows of a region: the whole of it when it is small enough, else overlapping pieces.
+fn windows(base: usize, size: usize) -> Vec<(usize, usize)> {
+    if size <= 2 * WINDOW {
+        return vec![(base, size)];
+    }
+    let mut out = Vec::new();
+    let mut off = 0;
+    while off < size {
+        let len = WINDOW.min(size - off);
+        out.push((base + off, len));
+        if off + len >= size {
+            break;
+        }
+        off += WINDOW - WINDOW_OVERLAP;
+    }
+    out
+}
+
+fn find_hud_region(t: &Target, key: (u32, usize)) -> Option<(usize, usize)> {
     let t0 = Instant::now();
     let mut found = None;
-    for (base, size) in t.regions(usize::MAX).into_iter().filter(|(b, s)| *b >= 0x1_0000_0000 && (64 << 20..=512 << 20).contains(s)) {
-        if t0.elapsed() > Duration::from_secs(120) {
-            break;
-        }
-        let mut buf = vec![0u8; size];
-        if t.read(base, &mut buf) == size && !labels_in(&buf, base).is_empty() {
-            found = Some((base, size));
-            break;
+    // a window with only a faded place label (text still there, owner gone) is kept as the answer if no window
+    // shows a live one: the live one shows for a few seconds at a border, the text stays a while. A live one
+    // wins at once, since a label's text and its owner can straddle a window boundary and only the window
+    // that holds both can read it.
+    let mut faded = None;
+    let mut buf = Vec::new();
+    'regions: for (base, size) in t.regions(usize::MAX).into_iter().filter(|(b, s)| *b >= 0x1_0000_0000 && *s >= 64 << 20) {
+        for (wbase, wsize) in windows(base, size) {
+            if t0.elapsed() > Duration::from_secs(120) {
+                break 'regions;
+            }
+            buf.resize(wsize, 0);
+            if t.read(wbase, &mut buf[..wsize]) != wsize {
+                continue;
+            }
+            let is_place = |n: &String| !crate::names::swept(key) || crate::names::known(key, n) == Some(true);
+            if labels_in(&buf[..wsize], wbase).iter().any(is_place) {
+                found = Some((wbase, wsize));
+                break 'regions;
+            }
+            if faded.is_none() && label_texts_in(&buf[..wsize], wbase).iter().any(is_place) {
+                faded = Some((wbase, wsize));
+            }
         }
     }
+    let found = found.or(faded);
     crate::log::say(match found {
         Some((b, s)) => format!("GTA VI RPC: the HUD's labels live at {b:#x} (+{} MiB; {:.0} s to find)", s >> 20, t0.elapsed().as_secs_f32()),
         None => format!("GTA VI RPC: the HUD's area label was not found ({:.0} s); the HUD makes it when it first shows an area; trying again in 90 s", t0.elapsed().as_secs_f32()),
@@ -97,6 +139,17 @@ fn find_hud_region(t: &Target) -> Option<(usize, usize)> {
 /// at. Labels the HUD has let go of keep their text for a while but lose that owner. The cost is bounded:
 /// at most `MAX_LABELS` candidates, then two linear passes over the buffer with small lookup sets.
 pub fn labels_in(buf: &[u8], base: usize) -> Vec<String> {
+    let cands = label_candidates(buf, base);
+    owned_labels(buf, base, cands)
+}
+
+/// The texts of every label-shaped string in the region, live or faded (see [`labels_in`]).
+pub fn label_texts_in(buf: &[u8], base: usize) -> Vec<String> {
+    label_candidates(buf, base).into_iter().map(|(_, n)| n).collect()
+}
+
+/// The name-like UTF-16 texts before a `$fon` tag, with their addresses (at most `MAX_LABELS`).
+fn label_candidates(buf: &[u8], base: usize) -> Vec<(usize, String)> {
     const MAX_LABELS: usize = 64;
     let mut cands: Vec<(usize, String)> = Vec::new();
     for tag in memchr::memmem::find_iter(buf, b"$fon") {
@@ -126,6 +179,11 @@ pub fn labels_in(buf: &[u8], base: usize) -> Vec<String> {
             cands.push((base + p, name));
         }
     }
+    cands
+}
+
+/// Of the candidates, those a string object owns (live labels).
+fn owned_labels(buf: &[u8], base: usize, cands: Vec<(usize, String)>) -> Vec<String> {
     if cands.is_empty() {
         return Vec::new();
     }
@@ -160,17 +218,22 @@ pub fn labels_in(buf: &[u8], base: usize) -> Vec<String> {
     cands.into_iter().zip(owned).filter(|(_, o)| *o).map(|((_, n), _)| n).collect()
 }
 
-/// The one live label: with several (nothing in the bytes says which is the area), the one shown before
-/// stays, else the first; the choice is logged once.
-pub fn label_in(buf: &[u8], base: usize, previous: Option<&str>) -> Option<String> {
-    let all = labels_in(buf, base);
+/// Whether a live label keeps the HUD region alive and marks it when looking for it: a place the game lists,
+/// or, while the game's place names are not known yet, any label.
+fn counts(key: (u32, usize), name: &str) -> bool {
+    crate::names::known(key, name).unwrap_or(!crate::names::swept(key))
+}
+
+/// The one place to show out of the live place labels: with several (an old label not yet let go), the one
+/// shown before stays, else the first; the choice is logged.
+pub fn pick_label(all: Vec<String>, previous: Option<&str>) -> Option<String> {
     if all.len() > 1 {
         if let Some(p) = previous {
             if let Some(same) = all.iter().find(|n| n.as_str() == p) {
                 return Some(same.clone());
             }
         }
-        crate::log::say(format!("GTA VI RPC: several live HUD labels ({}); showing the first", all.join(", ")));
+        crate::log::say(format!("GTA VI RPC: several live place labels ({}); showing the first", all.join(", ")));
     }
     all.into_iter().next()
 }
@@ -213,9 +276,9 @@ pub struct Title {
 impl Title {
     /// Attaches to the running layer when its title image is one with a known layout.
     pub fn attach(pid: u32) -> Option<Title> {
-        let target = if pid != 0 { Target::open_pid(pid)? } else { Target::open("victory.exe")? };
+        let target = if pid != 0 { Target::open_pid(pid)? } else { Target::open_game()? };
         let img = target.image()?;
-        let hash = img.name.strip_prefix("victory-image-")?.strip_suffix(".dll")?;
+        let hash = crate::scan::image_hash(&img.name)?;
         let layout = LAYOUTS.iter().find(|l| l.image_hash == hash)?;
         Some(Title { base: img.base, pid: target.pid, target, layout })
     }
@@ -238,6 +301,8 @@ impl Title {
     /// objects only when it first shows an area.
     pub fn area(&self) -> Option<String> {
         let key = (self.pid, self.base);
+        // the game's own list of place names, found on a thread of its own (labels count only once it is known)
+        crate::names::ensure(key, self.pid);
         let region = {
             let mut st = HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner());
             match &*st {
@@ -256,7 +321,7 @@ impl Title {
                 let pid = self.pid;
                 let spawned = std::thread::Builder::new().spawn(move || {
                     // A failed sweep must leave Searching even if it unwinds.
-                    let found = std::panic::catch_unwind(|| Target::open_pid(pid).and_then(|t| find_hud_region(&t))).ok().flatten();
+                    let found = std::panic::catch_unwind(|| Target::open_pid(pid).and_then(|t| find_hud_region(&t, key))).ok().flatten();
                     let mut st = HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(h) = st.as_mut().filter(|h| h.key == key) {
                         h.finish(&token, found);
@@ -274,12 +339,18 @@ impl Title {
         let t0 = Instant::now();
         let read = self.target.read(base, &mut buf) == size;
         let previous = LAST_AREA.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let found = if read { label_in(&buf, base, previous.as_deref()) } else { None };
+        let live = if read { labels_in(&buf, base) } else { Vec::new() };
+        // the region stays while it holds labels that count (see `counts`): a region of prompts alone is let go
+        let any = live.iter().any(|n| counts(key, n));
+        // only the labels the game lists as place names: the HUD's prompts ("Turn Right") go through the same
+        // text path; until the tables are found (the first half-minute of a process), nothing counts
+        let places: Vec<String> = live.into_iter().filter(|n| crate::names::known(key, n) == Some(true)).collect();
+        let found = pick_label(places, previous.as_deref());
         if t0.elapsed() > Duration::from_secs(2) {
             crate::log::say(format!("GTA VI RPC: reading the HUD's region took {:.1} s", t0.elapsed().as_secs_f32()));
         }
         let mut st = HUD_LABEL.lock().unwrap_or_else(|e| e.into_inner());
-        update_region(&mut st, key, region, read, found.is_some());
+        update_region(&mut st, key, region, read, any);
         if let Some(name) = &found {
             *LAST_AREA.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
         }
@@ -406,7 +477,7 @@ mod tests {
         buf[0x210..0x218].copy_from_slice(&7u64.to_le_bytes());
         buf[0x300..0x308].copy_from_slice(&((base + 0x200) as u64).to_le_bytes());
         assert_eq!(labels_in(&buf, base), vec!["Hamlet".to_string()]);
-        assert_eq!(label_in(&buf, base, None).as_deref(), Some("Hamlet"));
+        assert_eq!(pick_label(labels_in(&buf, base), None).as_deref(), Some("Hamlet"));
         // a second live label: the one shown before stays
         put_label(&mut buf, 0x180, "Vice City");
         buf[0x220..0x228].copy_from_slice(&((base + 0x180) as u64).to_le_bytes());
@@ -414,8 +485,9 @@ mod tests {
         buf[0x230..0x238].copy_from_slice(&10u64.to_le_bytes());
         buf[0x308..0x310].copy_from_slice(&((base + 0x220) as u64).to_le_bytes());
         assert_eq!(labels_in(&buf, base), vec!["Hamlet".to_string(), "Vice City".to_string()]);
-        assert_eq!(label_in(&buf, base, Some("Vice City")).as_deref(), Some("Vice City"));
-        assert_eq!(label_in(&buf, base, Some("Nowhere")).as_deref(), Some("Hamlet"));
+        assert_eq!(pick_label(labels_in(&buf, base), Some("Vice City")).as_deref(), Some("Vice City"));
+        assert_eq!(pick_label(labels_in(&buf, base), Some("Nowhere")).as_deref(), Some("Hamlet"));
+        assert_eq!(pick_label(Vec::new(), Some("Hamlet")), None);
         // the owners go: no live label
         buf[0x300..0x310].fill(0);
         assert!(labels_in(&buf, base).is_empty());
@@ -426,6 +498,18 @@ mod tests {
         put_label(&mut buf, 0x100, "RECENT");
         buf[0x300..0x308].copy_from_slice(&((base + 0x200) as u64).to_le_bytes());
         assert!(labels_in(&buf, base).is_empty());
+    }
+
+    #[test]
+    fn big_regions_are_cut_into_overlapping_windows() {
+        assert_eq!(windows(0x1000, 300 << 20), vec![(0x1000, 300 << 20)]);
+        let w = windows(0x1000, 1172 << 20);
+        assert_eq!(w[0], (0x1000, WINDOW));
+        assert_eq!(w[1].0, 0x1000 + WINDOW - WINDOW_OVERLAP);
+        assert!(w.windows(2).all(|p| p[0].0 + p[0].1 > p[1].0));
+        let last = w.last().unwrap();
+        assert_eq!(last.0 + last.1, 0x1000 + (1172 << 20));
+        assert!(w.iter().all(|&(_, s)| s <= WINDOW));
     }
 
     #[test]

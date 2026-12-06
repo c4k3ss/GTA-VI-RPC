@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32First, Module32Next, Process32First, Process32Next, MODULEENTRY32,
     PROCESSENTRY32, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+use windows_sys::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE, PAGE_GUARD, PAGE_NOACCESS};
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
 
 const CHUNK: usize = 32 << 20;
@@ -66,9 +66,24 @@ fn pid_of(name: &str) -> Option<u32> {
     }
 }
 
+/// Executable names of the layers this tool knows, for the scanner commands that are not given a window.
+pub const GAME_PROCESSES: &[&str] = &["victory.exe", "larp.exe"];
+
+/// The hash in a mapped title image's name, `<layer>-image-<hash>.dll`, whatever the layer calls itself.
+pub fn image_hash(name: &str) -> Option<&str> {
+    let hash = name.strip_suffix(".dll")?;
+    let (_, hash) = hash.rsplit_once("-image-")?;
+    (!hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit())).then_some(hash)
+}
+
 impl Target {
     pub fn open(process: &str) -> Option<Target> {
         Target::open_pid(pid_of(process)?)
+    }
+
+    /// The running layer, whichever of the known ones it is.
+    pub fn open_game() -> Option<Target> {
+        GAME_PROCESSES.iter().find_map(|p| Target::open(p))
     }
 
     pub fn open_pid(pid: u32) -> Option<Target> {
@@ -96,9 +111,10 @@ impl Target {
         }
     }
 
-    /// The title's image. Some forks map small `victory-image-*` helpers next to it; the game is the big one.
+    /// The title's image, `<layer>-image-<hash>.dll` (`victory-image-…`, `larp-image-…`). Some layers map small
+    /// helpers with the same shape next to it; the game is the big one.
     pub fn image(&self) -> Option<&Module> {
-        self.modules.iter().filter(|m| m.name.starts_with("victory-image-")).max_by_key(|m| m.size)
+        self.modules.iter().filter(|m| image_hash(&m.name).is_some()).max_by_key(|m| m.size)
     }
 
     pub fn owner(&self, addr: usize) -> String {
@@ -115,6 +131,33 @@ impl Target {
         // SAFETY: reading another process's memory into our own buffer; failures return 0.
         let ok = unsafe { ReadProcessMemory(self.handle, addr as *const _, buf.as_mut_ptr() as *mut _, buf.len(), &mut n) };
         if ok == 0 { 0 } else { n }
+    }
+
+    /// The title's private (not mapped, not module) committed readable regions above 4 GB of 1 MiB and more, in
+    /// address order: its own data lives there.
+    pub fn private_regions(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut addr = 0x1_0000_0000usize;
+        loop {
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: query of another process's address space into a local structure.
+            let n = unsafe { VirtualQueryEx(self.handle, addr as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+            if n == 0 {
+                break;
+            }
+            let base = mbi.BaseAddress as usize;
+            let size = mbi.RegionSize;
+            if mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && size >= 1 << 20
+                && !self.modules.iter().any(|m| m.base <= base && base < m.base + m.size)
+            {
+                out.push((base, size));
+            }
+            addr = match base.checked_add(size) {
+                Some(a) if a < 0x7fff_ffff_ffff => a,
+                _ => break,
+            };
+        }
+        out
     }
 
     /// Committed, readable regions outside the modules, largest first (the title's heaps hold what we look for).
@@ -212,8 +255,8 @@ pub fn run(args: &[String]) {
     } else {
         args.iter().map(|s| s.as_bytes().to_vec()).collect()
     };
-    let Some(t) = Target::open("victory.exe") else {
-        eprintln!("vi-rpc scan: victory.exe is not running");
+    let Some(t) = Target::open_game() else {
+        eprintln!("vi-rpc scan: no game layer (victory.exe, larp.exe) is running");
         std::process::exit(1);
     };
     let Some(img) = t.image() else {
@@ -323,8 +366,8 @@ mod tests {
 /// of the last full scan (clock.txt, kept) and writes the survivors to clock-again.txt, with the fixed pointers
 /// the image holds at them. Repeat `--again` as the clock moves: survivors only ever shrink.
 pub fn find(args: &[String]) {
-    let Some(t) = Target::open("victory.exe") else {
-        eprintln!("GTA VI RPC: victory.exe is not running");
+    let Some(t) = Target::open_game() else {
+        eprintln!("GTA VI RPC: no game layer (victory.exe, larp.exe) is running");
         std::process::exit(1);
     };
     let img = t.image().expect("the title image is not loaded");
@@ -497,8 +540,8 @@ pub fn find(args: &[String]) {
 /// fixed pointers at those (one hop), then one more hop. Prints every chain `image+off -> [+a] -> [+b] -> place`
 /// and saves them to chains.txt. One full sweep per hop, so a few minutes each; pause the game for it.
 pub fn chase(args: &[String]) {
-    let Some(t) = Target::open("victory.exe") else {
-        eprintln!("GTA VI RPC: victory.exe is not running");
+    let Some(t) = Target::open_game() else {
+        eprintln!("GTA VI RPC: no game layer (victory.exe, larp.exe) is running");
         std::process::exit(1);
     };
     let img = t.image().expect("the title image is not loaded");
@@ -563,8 +606,8 @@ pub fn chase(args: &[String]) {
 /// `vi-rpc peek <hex addr> [...]` (or no address: every place in clock-again.txt): 64 bytes before and after each,
 /// as u32 and f32 columns, to see what the game keeps next to a clock field.
 pub fn peek(args: &[String]) {
-    let Some(t) = Target::open("victory.exe") else {
-        eprintln!("GTA VI RPC: victory.exe is not running");
+    let Some(t) = Target::open_game() else {
+        eprintln!("GTA VI RPC: no game layer (victory.exe, larp.exe) is running");
         std::process::exit(1);
     };
     let out_dir = std::env::current_exe().unwrap_or_default().with_file_name("");
@@ -606,8 +649,8 @@ pub fn dump(args: &[String]) {
     };
     let addr = usize::from_str_radix(addr.trim_start_matches("0x"), 16).expect("a hex address");
     let len = usize::from_str_radix(len.trim_start_matches("0x"), 16).expect("a hex length");
-    let Some(t) = Target::open("victory.exe") else {
-        eprintln!("GTA VI RPC: victory.exe is not running");
+    let Some(t) = Target::open_game() else {
+        eprintln!("GTA VI RPC: no game layer (victory.exe, larp.exe) is running");
         std::process::exit(1);
     };
     let mut data = vec![0u8; len];
@@ -647,8 +690,8 @@ pub fn pages(args: &[String]) {
         std::process::exit(2);
     };
     let out_dir = std::env::current_exe().unwrap_or_default().with_file_name("");
-    let Some(t) = Target::open("victory.exe") else {
-        eprintln!("GTA VI RPC: victory.exe is not running");
+    let Some(t) = Target::open_game() else {
+        eprintln!("GTA VI RPC: no game layer (victory.exe, larp.exe) is running");
         std::process::exit(1);
     };
     let mut out: Vec<u8> = Vec::with_capacity(64 << 20);
@@ -696,8 +739,8 @@ pub fn pdiff(args: &[String]) {
 }
 
 fn save_cand(out_dir: &std::path::Path, label: &str, addrs: &[u64]) {
-    let Some(t) = Target::open("victory.exe") else {
-        eprintln!("GTA VI RPC: victory.exe is not running");
+    let Some(t) = Target::open_game() else {
+        eprintln!("GTA VI RPC: no game layer (victory.exe, larp.exe) is running");
         std::process::exit(1);
     };
     let mut out: Vec<u8> = Vec::with_capacity(addrs.len() * (8 + PAGE));
@@ -819,8 +862,8 @@ pub fn watch(args: &[String]) {
         .map(|l| l.trim().as_bytes().to_vec())
         .filter(|n| (3..=15).contains(&n.len()))
         .collect();
-    let Some(t) = Target::open("victory.exe") else {
-        eprintln!("GTA VI RPC: victory.exe is not running");
+    let Some(t) = Target::open_game() else {
+        eprintln!("GTA VI RPC: no game layer (victory.exe, larp.exe) is running");
         std::process::exit(1);
     };
     let spans0: Vec<(usize, usize)> = t.regions(usize::MAX).into_iter().filter(|(b, s)| b + s > lo && *b < hi).collect();
@@ -940,7 +983,7 @@ pub fn ptrs_cmd(args: &[String]) {
     let value = u64::from_str_radix(args.first().expect("value").trim_start_matches("0x"), 16).expect("hex");
     let lo = args.get(1).map(|a| usize::from_str_radix(a.trim_start_matches("0x"), 16).expect("hex lo")).unwrap_or(0);
     let hi = args.get(2).map(|a| usize::from_str_radix(a.trim_start_matches("0x"), 16).expect("hex hi")).unwrap_or(0x7fff_ffff_ffff);
-    let Some(t) = Target::open("victory.exe") else { eprintln!("not running"); std::process::exit(1) };
+    let Some(t) = Target::open_game() else { eprintln!("not running"); std::process::exit(1) };
     let hits = pointers_to(&t, value, lo, hi);
     println!("{} places hold {value:#x}", hits.len());
     for h in hits.iter().take(60) { println!("  {h:#x} ({})", t.owner(*h)); }
@@ -974,7 +1017,7 @@ fn pointers_to(t: &Target, value: u64, lo: usize, hi: usize) -> Vec<usize> {
 pub fn regions_cmd(args: &[String]) {
     let lo = usize::from_str_radix(args.first().expect("lo").trim_start_matches("0x"), 16).unwrap();
     let hi = usize::from_str_radix(args.get(1).expect("hi").trim_start_matches("0x"), 16).unwrap();
-    let Some(t) = Target::open("victory.exe") else { eprintln!("not running"); std::process::exit(1) };
+    let Some(t) = Target::open_game() else { eprintln!("not running"); std::process::exit(1) };
     let mut addr = lo;
     let mut n_out = 0;
     while addr < hi && n_out < 400 {
@@ -995,8 +1038,8 @@ pub fn snap(args: &[String]) {
     let out_dir = std::env::current_exe().unwrap_or_default().with_file_name("");
     match args.first().map(String::as_str) {
         Some(label) if args.len() == 1 => {
-            let Some(t) = Target::open("victory.exe") else {
-                eprintln!("GTA VI RPC: victory.exe is not running");
+            let Some(t) = Target::open_game() else {
+                eprintln!("GTA VI RPC: no game layer (victory.exe, larp.exe) is running");
                 std::process::exit(1);
             };
             let img = t.image().expect("the title image is not loaded");
@@ -1065,8 +1108,8 @@ pub fn diff(args: &[String]) {
 /// read from the title when none is given), with the surrounding 16 u32 so a name hash can be spotted. Saves
 /// boxes.txt. A zone record array shows up as many hits with one stride.
 pub fn boxes(args: &[String]) {
-    let Some(t) = Target::open("victory.exe") else {
-        eprintln!("GTA VI RPC: victory.exe is not running");
+    let Some(t) = Target::open_game() else {
+        eprintln!("GTA VI RPC: no game layer (victory.exe, larp.exe) is running");
         std::process::exit(1);
     };
     let out_dir = std::env::current_exe().unwrap_or_default().with_file_name("");
