@@ -6,3 +6,4 @@ __pycache__/
 *.toml
 !Cargo.toml
 !vi-rpc.example.toml
+!asi/rust-toolchain.toml

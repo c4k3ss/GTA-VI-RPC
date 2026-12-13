@@ -1,0 +1,3 @@
+# The compiler every release is built and tested with (the release workflow installs the same one), as for the radio.
+[toolchain]
+channel = "1.100.1"
