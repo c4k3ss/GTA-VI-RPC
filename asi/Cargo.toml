@@ -1,0 +1,23 @@
+[package]
+name = "vi_rpc"
+version = "0.4.0-dev"
+edition = "2021"
+description = "Discord Rich Presence for GTA VI (Xbox build 1.0.2.1 on a PC runtime), as an .asi mod"
+license = "MIT"
+repository = "https://github.com/c4k3ss/GTA-VI-RPC"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_IO",
+  "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_SystemServices", "Win32_System_Threading",
+] }
+# Discord's pipe speaks JSON
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+debug = 1
+panic = "unwind" # a panic ends only its own thread, not the game (lib.rs log_panics)
