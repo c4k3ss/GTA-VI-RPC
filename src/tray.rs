@@ -124,12 +124,12 @@ pub fn run(start_hidden: bool) -> bool {
     let pause = CheckMenuItem::new("Pause presence", true, app::PAUSED.load(Ordering::Relaxed), None);
     let autostart = CheckMenuItem::new("Start with Windows", true, starts_with_windows(), None);
     let toggle = MenuItem::new(if visible { "Hide console" } else { "Show console" }, true, None);
-    let check = MenuItem::new("Check for updates", true, None);
+    // the last version of this app: no updates, no install; the menu points at the .asi mod instead
+    let check = MenuItem::new("Get the new .asi mod...", true, None);
     let about = MenuItem::new(format!("About GTA VI RPC {}", crate::update::VERSION), true, None);
-    let install = MenuItem::new("Install to Start Menu...", !crate::install::running_installed(), None);
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
-    let _ = menu.append_items(&[&pause, &autostart, &PredefinedMenuItem::separator(), &toggle, &check, &about, &install, &PredefinedMenuItem::separator(), &quit]);
+    let _ = menu.append_items(&[&pause, &autostart, &PredefinedMenuItem::separator(), &toggle, &check, &about, &PredefinedMenuItem::separator(), &quit]);
     let icon = Icon::from_resource(1, None).ok();
     let mut builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(format!("GTA VI RPC {}", crate::update::VERSION));
     if let Some(i) = icon {
@@ -173,6 +173,10 @@ pub fn run(start_hidden: bool) -> bool {
                 app::PAUSED.store(on, Ordering::Relaxed);
                 crate::log::say(if on { "GTA VI RPC: presence paused" } else { "GTA VI RPC: presence resumed" });
             } else if ev.id == autostart.id() {
+                let _swap = app::SWAP.lock().unwrap_or_else(|e| e.into_inner());
+                if app::STOP.load(Ordering::SeqCst) {
+                    return false;
+                }
                 let on = autostart.is_checked();
                 if set_start_with_windows(on) {
                     crate::log::say(if on { "GTA VI RPC: will start with Windows" } else { "GTA VI RPC: will not start with Windows" });
@@ -181,17 +185,7 @@ pub fn run(start_hidden: bool) -> bool {
                     autostart.set_checked(!on);
                 }
             } else if ev.id == check.id() {
-                app::CHECK_NOW.store(true, Ordering::Relaxed);
-            } else if ev.id == install.id() {
-                match crate::install::install_and_start() {
-                    Ok(true) => {
-                        // the installed copy is up: this one leaves
-                        app::STOP.store(true, Ordering::SeqCst);
-                        return false;
-                    }
-                    Ok(false) => install.set_enabled(false),
-                    Err(e) => crate::log::say(format!("GTA VI RPC: install failed ({e})")),
-                }
+                open_url(crate::migrate::RELEASE_URL);
             } else if ev.id == about.id() {
                 open_url(app::REPO_URL);
             }

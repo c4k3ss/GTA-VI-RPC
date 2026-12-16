@@ -1,7 +1,11 @@
 name: Release
 
-# Push a tag like v0.1.1 and this builds vi-rpc.exe and attaches it to a GitHub release of that tag.
-# Running copies of the tool find it there (auto-update checks releases/latest for `vi-rpc.exe`).
+# Push a tag like v0.4.0 and this builds both programs and attaches them to a GitHub release of that tag:
+# - vi_rpc.zip (vi_rpc.asi), vi_rpc.asi on its own and vi_rpc.pdb (its symbols, for crash reports): the .asi mod;
+# - vi-rpc.exe: the last version of the old app (0.4.0). Copies of 0.3.x update themselves to it (their updater looks
+#   for exactly this asset name on releases/latest, at least 500,000 bytes); it shows the note about the .asi mod and
+#   never updates itself again.
+# - SHA256SUMS.txt.
 
 on:
   push:
@@ -17,24 +21,95 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check the tag matches Cargo.toml
+      - name: Check the mod tag and the final app version
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME.TrimStart("v")
-          $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ($tag -ne $cargo) { Write-Error "tag $tag but Cargo.toml says $cargo"; exit 1 }
+          $app = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($app -ne "0.4.0") { Write-Error "the final app must stay at 0.4.0, but Cargo.toml says $app"; exit 1 }
+          $mod = (Select-String -Path asi/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($tag -ne $mod) { Write-Error "tag $tag but asi/Cargo.toml says $mod"; exit 1 }
 
-      - uses: dtolnay/rust-toolchain@stable
+      # the compiler pinned in asi/rust-toolchain.toml, for both: releases are built with the one they were tested with
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
 
-      - name: Build
-        run: cargo build --release --locked
+      - name: Check the toolchain matches asi/rust-toolchain.toml
+        shell: pwsh
+        run: |
+          $pinned = (Select-String -Path asi/rust-toolchain.toml -Pattern '^channel = "(.+)"').Matches[0].Groups[1].Value
+          if ($pinned -ne "1.100.1") { Write-Error "asi/rust-toolchain.toml pins $pinned; update the workflow too"; exit 1 }
+          rustc --version
 
-      - name: Test
-        run: cargo test --release --locked
+      - name: Build and test the .asi
+        working-directory: asi
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked
 
+      # a mod that does not load does nothing for anyone: never publish one
+      - name: Check the DLL loads
+        shell: pwsh
+        run: |
+          Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern System.IntPtr LoadLibraryW(string path);'
+          $p = (Resolve-Path asi/target/release/vi_rpc.dll).Path
+          if ([W.K]::LoadLibraryW($p) -eq [System.IntPtr]::Zero) {
+            Write-Error "vi_rpc.dll does not load (error $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"; exit 1
+          }
+          "vi_rpc.dll loads"
+
+      - name: Build and test the exe
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked
+
+      # 0.3.x copies swap this exe in and exit once it has started: one that cannot start cannot roll back
+      - name: Check the exe starts
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath target/release/vi-rpc.exe -ArgumentList "--version" -PassThru -NoNewWindow
+          $null = $p.Handle # kept open, or ExitCode can come back empty
+          if (-not $p.WaitForExit(30000)) { $p.Kill(); Write-Error "vi-rpc.exe --version did not exit"; exit 1 }
+          if ($p.ExitCode -ne 0) { Write-Error "vi-rpc.exe --version exited with $($p.ExitCode)"; exit 1 }
+          $size = (Get-Item target/release/vi-rpc.exe).Length
+          if ($size -lt 500000) { Write-Error "vi-rpc.exe is $size bytes; 0.3.x updaters refuse anything under 500,000"; exit 1 }
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path target/release/vi-rpc.exe).Path))
+          if (-not $text.Contains("Microsoft.Windows.Common-Controls")) { Write-Error "vi-rpc.exe has no manifest"; exit 1 }
+          "vi-rpc.exe starts ($size bytes, manifest in)"
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item asi/target/release/vi_rpc.dll dist/vi_rpc.asi
+          Copy-Item asi/target/release/vi_rpc.pdb dist/
+          Copy-Item target/release/vi-rpc.exe dist/
+          Compress-Archive -Path dist/vi_rpc.asi -DestinationPath vi_rpc.zip
+          $lines = foreach ($f in @("vi_rpc.zip", "dist/vi_rpc.asi", "dist/vi-rpc.exe")) {
+            "$((Get-FileHash $f -Algorithm SHA256).Hash.ToLower())  $(Split-Path $f -Leaf)"
+          }
+          $lines | Out-File -Encoding ascii SHA256SUMS.txt
+
+      - name: Select release notes
+        id: notes
+        shell: pwsh
+        run: |
+          $path = ".github/release-notes/$env:GITHUB_REF_NAME.md"
+          if (-not (Test-Path -LiteralPath $path)) { Write-Error "no release notes at $path"; exit 1 }
+          "path=$path" >> $env:GITHUB_OUTPUT
+
+      # a pre-release (a tag with '-') is never "latest": 0.3.x copies update only from releases/latest
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
           name: GTA VI RPC ${{ github.ref_name }}
-          generate_release_notes: true
-          files: target/release/vi-rpc.exe
+          body_path: ${{ steps.notes.outputs.path }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
+          files: |
+            vi_rpc.zip
+            dist/vi_rpc.asi
+            dist/vi_rpc.pdb
+            dist/vi-rpc.exe
+            SHA256SUMS.txt

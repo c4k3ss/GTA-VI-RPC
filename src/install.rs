@@ -48,49 +48,11 @@ pub fn running_installed() -> bool {
     }
 }
 
-/// Whether an installed copy exists (this one or another).
-pub fn is_installed() -> bool {
-    installed_exe().is_some_and(|p| p.is_file())
-}
-
-/// The marker for "asked once, said no".
-fn declined_marker() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("vi-rpc").join("no-install"))
-}
-
 fn ask(text: &str) -> bool {
     let text = wide(text);
     let caption = wide(NAME);
     // SAFETY: NUL-terminated strings that outlive the call.
     unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
-}
-
-/// On a first interactive start from somewhere else: offers the install once. Returns true when the installed
-/// copy was started and this process should exit.
-pub fn offer() -> bool {
-    if running_installed() || is_installed() || declined_marker().is_some_and(|m| m.exists()) {
-        return false;
-    }
-    let yes = ask(&format!(
-        "Install {NAME} to your Start Menu?\n\nIt copies itself to %LOCALAPPDATA%\\Programs\\{NAME}, adds a Start Menu shortcut and an entry in Settings > Apps for removal. Updates keep the installed copy current.\n\nNo keeps it running from where it is (asked once; the tray menu can install later)."
-    ));
-    if !yes {
-        if let Some(m) = declined_marker() {
-            if let Some(d) = m.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let _ = std::fs::write(m, "the Start Menu install was declined once; delete this file to be asked again\r\n");
-        }
-        return false;
-    }
-    match install_and_start() {
-        Ok(true) => true,
-        Ok(false) => false,
-        Err(e) => {
-            crate::log::say(format!("GTA VI RPC: install failed ({e}); running from here"));
-            false
-        }
-    }
 }
 
 /// Copies this exe to the install folder, makes the shortcut and the Apps entry, and starts the installed copy
@@ -215,7 +177,6 @@ fn register(target: &Path) -> Result<(), String> {
 /// first (the quit event) and given a few seconds; the folder goes after this process has exited too, since
 /// this exe is usually the installed one.
 pub fn uninstall() {
-    use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
     if !ask(&format!("Remove {NAME} from this PC?\n\nThe Start Menu shortcut, the Settings > Apps entry, the start-with-Windows setting and the program folder go; the log and settings under %LOCALAPPDATA%\\vi-rpc stay.")) {
         return;
     }
@@ -236,21 +197,37 @@ pub fn uninstall() {
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0) };
         return;
     }
+    unregister();
+    crate::tray::set_start_with_windows(false);
+    remove_after_exit(dir().as_deref(), &[]);
+}
+
+/// The Start Menu shortcut and the Settings > Apps entry go.
+pub fn unregister() {
+    use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
     if let Some(l) = shortcut() {
         let _ = std::fs::remove_file(l);
     }
-    crate::tray::set_start_with_windows(false);
     // SAFETY: a NUL-terminated key name.
     unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(UNINSTALL_KEY).as_ptr()) };
-    if let Some(dir) = dir() {
-        // this exe cannot delete itself while it runs: a detached PowerShell removes the folder after a pause,
-        // retrying while the exe is still locked
-        let script = "Start-Sleep -Seconds 2; for ($i = 0; $i -lt 20; $i++) { try { Remove-Item -LiteralPath $env:VI_RPC_DIR -Recurse -Force -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 500 } }";
-        // (its working directory outside the folder: Windows keeps a process's current directory locked)
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", script])
-            .env("VI_RPC_DIR", &dir)
-            .current_dir(std::env::temp_dir())
-            .spawn();
+}
+
+/// Removes `dir` (with everything in it) and `files` once this process has let go of them: a running exe cannot
+/// delete itself, so a detached PowerShell does it after a pause, retrying while a file is still locked. Paths reach
+/// it through environment variables only (`|` cannot be in a Windows path).
+pub fn remove_after_exit(dir: Option<&Path>, files: &[PathBuf]) {
+    if dir.is_none() && files.is_empty() {
+        return;
     }
+    let list = files.iter().map(|f| f.to_string_lossy().to_string()).collect::<Vec<_>>().join("|");
+    let script = "Start-Sleep -Seconds 2; \
+        if ($env:VI_RPC_DIR) { for ($i = 0; $i -lt 20; $i++) { try { if (Test-Path -LiteralPath $env:VI_RPC_DIR) { Remove-Item -LiteralPath $env:VI_RPC_DIR -Recurse -Force -ErrorAction Stop }; break } catch { Start-Sleep -Milliseconds 500 } } }; \
+        foreach ($p in ($env:VI_RPC_FILES -split '\\|')) { if (-not $p) { continue }; for ($i = 0; $i -lt 20; $i++) { try { if (Test-Path -LiteralPath $p -PathType Leaf) { Remove-Item -LiteralPath $p -Force -ErrorAction Stop }; break } catch { Start-Sleep -Milliseconds 500 } } }";
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .env("VI_RPC_DIR", dir.map(|d| d.as_os_str().to_os_string()).unwrap_or_default())
+        .env("VI_RPC_FILES", list)
+        // (its working directory outside the folder: Windows keeps a process's current directory locked)
+        .current_dir(std::env::temp_dir());
+    let _ = cmd.spawn();
 }

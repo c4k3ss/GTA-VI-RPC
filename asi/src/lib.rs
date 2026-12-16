@@ -1,12 +1,14 @@
 //! vi_rpc: Discord Rich Presence for GTA VI (the Xbox Series build 1.0.2.1 on a PC runtime), as a plain DLL for any
 //! .asi loader (larp's Larp\mods\, VISE's plugins\, ViceASI). It finds the game by its code, reads the game's own clock
 //! and the place names its HUD would show (reads only: it patches nothing and calls no game code), and talks to Discord
-//! over its local pipe from a thread of its own, with a timeout on every read and write.
+//! over its local pipe from a thread of its own, with a timeout on every read and write. It updates itself from the
+//! project's GitHub releases (update.rs; `auto_update` in vi_rpc.toml).
 #![allow(clippy::missing_safety_doc)]
 mod discord;
 mod game;
 mod place;
 mod text;
+mod update;
 
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,6 +27,9 @@ const TICK: Duration = Duration::from_secs(15);
 static mut OUR_MODULE: HMODULE = std::ptr::null_mut();
 static STARTED: AtomicBool = AtomicBool::new(false);
 static LINES: AtomicUsize = AtomicUsize::new(0);
+/// Set when the presence thread ends (a bug of ours that panicked, or a start that stopped): update.rs does not confirm
+/// a new version then.
+static PRESENCE_DOWN: AtomicBool = AtomicBool::new(false);
 const MAX_LINES: usize = 5000;
 
 /// Log file next to the DLL: vi_rpc.log (append; each line cut to 500 characters, at most MAX_LINES lines a session).
@@ -36,7 +41,8 @@ pub fn log(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(our_dir().join("vi_rpc.log")) {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let msg: String = msg.chars().take(500).map(|c| if c.is_control() { ' ' } else { c }).collect(); // one line each
-        let _ = writeln!(f, "{:>6} {}", t % 100000, msg);
+        // the whole line in one write: lines of two threads never interleave
+        let _ = f.write_all(format!("{:>6} {}\n", t % 100000, msg).as_bytes());
     }
 }
 
@@ -48,14 +54,22 @@ fn rotate_log() {
     }
 }
 
-fn our_dir() -> std::path::PathBuf {
+/// This DLL's file (vi_rpc.asi).
+pub fn our_path() -> std::path::PathBuf {
     let mut buf = [0u16; 1024];
     let n = unsafe { GetModuleFileNameW(OUR_MODULE, buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    let p = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n]));
-    p.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."))
+    std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n]))
 }
 
-/// rundll32 hosts only helpers (none yet); any other host is a game runtime or something that loads .asi files.
+pub fn our_dir() -> std::path::PathBuf {
+    our_path().parent().map(|d| d.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// The presence thread still runs (update.rs: a new version is confirmed only then).
+pub fn presence_alive() -> bool { !PRESENCE_DOWN.load(Ordering::SeqCst) }
+
+/// rundll32 hosts only helpers (update.rs vi_box: the update boxes); any other host is a game runtime or something that
+/// loads .asi files.
 fn host_is_rundll32() -> bool {
     let mut buf = [0u16; 1024];
     let n = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
@@ -73,7 +87,9 @@ fn log_panics() {
 
 unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
     log_panics();
-    match std::panic::catch_unwind(run) { Ok(()) => 0, Err(_) => 1 }
+    let r = std::panic::catch_unwind(run);
+    PRESENCE_DOWN.store(true, Ordering::SeqCst);
+    match r { Ok(()) => 0, Err(_) => 1 }
 }
 
 fn unix_now() -> i64 {
@@ -159,12 +175,22 @@ fn run() {
     }
     // the elapsed time counts from the game's start (this DLL loads with it)
     let start = unix_now();
-    // the game image, by its code. A process with none (a launcher that also loads .asi files) never gets past this.
+    // the game image, by its code. A process with none (a launcher that also loads .asi files) never gets past this and
+    // is not counted as a start by the updater.
     let t0 = Instant::now();
     let mut other_since: Option<Instant> = None;
     let mut waited_logged = false;
+    let mut booted = false;
     let (image, size) = loop {
-        match unsafe { game::scan_modules() } {
+        let scan = unsafe { game::scan_modules() };
+        if !booted && !matches!(scan, game::Scan::Nothing) {
+            booted = true;
+            // a just-updated version that keeps failing: the previous one is back from the next start (update.rs)
+            if !update::on_boot() { return; }
+            // the update check (vi_rpc.toml auto_update / auto_update_rc) on its own thread: nothing waits for it
+            update::launch();
+        }
+        match scan {
             game::Scan::Game { base, size, name, sig } => {
                 log(&format!("game image {name} at {base:#x}: code of build 1.0.2.1 ({}/{} sites)", sig.0, sig.1));
                 break (base, size);
@@ -173,6 +199,7 @@ fn run() {
                 if other_since.get_or_insert_with(Instant::now).elapsed().as_secs() >= 60 {
                     log(&format!("unsupported game build: {name} has other code ({}/{} sites of the Xbox build 1.0.2.1); \
                                   no presence", sig.0, sig.1));
+                    update::on_unsupported();
                     return;
                 }
             }
@@ -198,6 +225,7 @@ fn run() {
     let mut sent = false;
     let mut last_clock: Option<game::Clock> = None;
     let mut clock_running: Option<bool> = None;
+    let mut started = false;
     loop {
         let clock = unsafe { game::clock(image) };
         // research for the next step (paused / cutscene): does the clock stop? Logged when that changes.
@@ -207,6 +235,13 @@ fn run() {
                 log(&format!("game clock {} ({})", if running { "running" } else { "stopped" }, b.text_12h()));
                 clock_running = Some(running);
             }
+        }
+        // the clock runs: the game is in the world. A just-updated version counts this start (update.rs) and, once it has
+        // run a minute from here, is confirmed.
+        if matches!((last_clock, clock), (Some(a), Some(b)) if a != b) && !started {
+            started = true;
+            if !update::on_start() { return; }
+            update::start();
         }
         if matches!((last_clock, clock), (Some(a), Some(b)) if a != b) && place_on.is_none() {
             let (hits, sites) = unsafe { game::matches(image, size, &place::SITES) };

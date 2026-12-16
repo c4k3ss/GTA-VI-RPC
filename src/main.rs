@@ -19,6 +19,7 @@ mod app;
 mod install;
 mod layer;
 mod log;
+mod migrate;
 mod names;
 mod scan;
 mod state;
@@ -36,7 +37,9 @@ struct Config {
     app_id: String,
     /// Seconds between presence updates (Discord allows one per 15 s).
     interval: u64,
-    /// Fetch and install newer releases from GitHub (on start and every six hours).
+    /// Fetch and install newer releases from GitHub. Still read (old files have it), no longer used: v0.4.0 is the
+    /// last version of this app.
+    #[allow(dead_code)]
     auto_update: bool,
     /// Start with the console hidden (the tray menu shows it); `--console` on the command line overrides.
     hide_console: bool,
@@ -77,6 +80,20 @@ fn main() {
         Some("boxes") => return scan::boxes(&args[1..]),
         Some("udiff") => return scan::udiff(&args[1..]),
         Some("--uninstall") => return install::uninstall(),
+        // prints the version and exits: the release workflow starts the built exe with it (a missing import fails here)
+        Some("--version") => {
+            use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+            // SAFETY: a plain Win32 call; without a parent console the line goes nowhere, the exit code still counts
+            unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+            println!("vi-rpc {}", update::VERSION);
+            return;
+        }
+        // the .asi notice alone, to see it: nothing is done with the answer
+        Some("--asi-notice-preview") => {
+            tray::attach_or_alloc_console();
+            println!("{:?}", migrate::ask());
+            return;
+        }
         _ => {}
     }
     let exit_with_game = args.iter().any(|a| a == "--exit-with-game");
@@ -98,11 +115,6 @@ fn main() {
     }
     log::open_file();
     app::make_quit_event();
-    // a plain double-click from somewhere else (not a layer's `--exit-with-game` bundle): offer the Start Menu
-    // install once; when taken, the installed copy runs from here on
-    if args.is_empty() && install::offer() {
-        return;
-    }
     // (`--install` again in the installed copy, started with this process's arguments: nothing to do)
     if args.iter().any(|a| a == "--install") && !install::running_installed() {
         match install::install_and_start() {
@@ -128,6 +140,8 @@ fn main() {
         log::say(format!("GTA VI RPC: log file {}", p.display()));
     }
     let start_hidden = cfg.hide_console && !args.iter().any(|a| a == "--console");
+    // the last version of this app: the note about the .asi mod (waits while the game runs; none with --no-tray)
+    migrate::spawn(args.iter().any(|a| a == "--no-tray"));
     let worker = std::thread::spawn(move || {
         presence(cfg, exit_with_game);
         app::STOP.store(true, Ordering::Relaxed);
@@ -162,13 +176,14 @@ fn main() {
         std::process::exit(0);
     }
     let _ = worker.join();
+    // A notice-thread uninstall sets STOP too; let it finish before main ends the process.
+    let _swap = app::SWAP.lock().unwrap_or_else(|e| e.into_inner());
 }
 
 /// The presence loop: finds the game, talks to Discord, checks for updates. Returns when the game is gone
 /// (`--exit-with-game`), an update restarted the program, or Quit was chosen.
 fn presence(cfg: Config, exit_with_game: bool) {
     let t_start = Instant::now();
-    let mut next_update_check = Instant::now();
     let mut client: Option<DiscordIpcClient> = None;
     let mut started: Option<Instant> = None;
     let mut last_shown = String::new();
@@ -187,18 +202,8 @@ fn presence(cfg: Config, exit_with_game: bool) {
             bye(&mut client);
             return;
         }
-        let manual = app::CHECK_NOW.swap(false, Ordering::Relaxed);
-        if manual || (cfg.auto_update && Instant::now() >= next_update_check) {
-            next_update_check = Instant::now() + Duration::from_secs(6 * 3600);
-            app::set_status("Checking for updates");
-            if update::check_and_apply(manual) {
-                if let Some(c) = client.as_mut() {
-                    let _ = c.clear_activity();
-                    let _ = c.close();
-                }
-                return;
-            }
-        }
+        // v0.4.0 is the last version of this app (the presence is an .asi mod now): no update checks. A later release
+        // may carry this same exe again for copies still on 0.3.x, and it must not download itself over and over.
         if !cleaned_old && t_start.elapsed() > Duration::from_secs(120) {
             // this version has run for two minutes: the previous exe is not needed as a fallback any more
             update::clean_old();

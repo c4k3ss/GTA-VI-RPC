@@ -1,6 +1,6 @@
 [package]
 name = "vi_rpc"
-version = "0.4.0-dev"
+version = "0.4.0"
 edition = "2021"
 description = "Discord Rich Presence for GTA VI (Xbox build 1.0.2.1 on a PC runtime), as an .asi mod"
 license = "MIT"
@@ -13,9 +13,13 @@ crate-type = ["cdylib"]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_IO",
   "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_SystemServices", "Win32_System_Threading",
+  # self-update (update.rs): the release download, and its Yes / No boxes
+  "Win32_Networking_WinHttp", "Win32_UI_WindowsAndMessaging",
 ] }
-# Discord's pipe speaks JSON
+# Discord's pipe speaks JSON; so does GitHub's release API (update.rs)
 serde_json = "1"
+# the update download's SHA-256 (update.rs)
+sha2 = "0.10"
 
 [profile.release]
 opt-level = 2
