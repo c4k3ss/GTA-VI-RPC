@@ -9,84 +9,121 @@
 <h4 align="center">Discord Rich Presence for GTA VI on PC</h4>
 
 <p align="center">
-  <a href="#key-features">Key Features</a> •
-  <a href="#upcoming">Upcoming</a> •
-  <a href="#how-to-use">How To Use</a> •
-  <a href="#download">Download</a> •
+  <a href="#features">Features</a> •
+  <a href="#requirements">Requirements</a> •
+  <a href="#install">Install</a> •
+  <a href="#what-it-touches">What It Touches</a> •
   <a href="#how-it-works">How It Works</a> •
-  <a href="#for-layer-developers">For Layer Developers</a> •
   <a href="#building-from-source">Building From Source</a> •
   <a href="#license">License</a>
 </p>
 
 <p align="center"><img src="https://raw.githubusercontent.com/c4k3ss/GTA-VI-RPC/main/presence.png"></p>
 
-## Key Features
+## Features
 
-* **Works with every VIctory-based build** - VIctory, victory-fork, Belobug, DexNom, AvatarManz, CGBJ, Flamingo, VItoriaBr and their forks
-* **Live game state** - Menus, loading and the world, with the in-game clock read from the game itself
-* **Where you are** - The area the game's HUD last named ("Exploring Hamlet"), read from the game too
-* **Conditional** - Shows up when the game is running, clears when it closes
-* **Tray icon** - Lives in the system tray; its menu pauses the presence, starts it with Windows, shows the console, checks for updates
-* **Pause presence** - One click hides what you are doing without closing the tool
-* **Start with Windows** - Optional, from the tray menu
-* **Nothing touched** - No injection, no patches, no game files; it reads the layer's window and the game's memory
-* **Auto-update** - Fetches new releases itself (on start, every six hours, or from the tray), checks their size and SHA-256 against GitHub, and keeps the previous exe as `vi-rpc.old.exe` until the new one has run for two minutes
-* **Logging** - What it does goes to `%LOCALAPPDATA%\vi-rpc\vi-rpc.log` and to the console the tray can show
-* **Lightweight** - One small exe, nothing to configure, no runtime to install
-* **Installs itself** - Optional: a Start Menu shortcut and a Settings > Apps entry from the exe itself, no installer download
+* **Where you are** - the area and city ("Exploring Bayside, Vice City"), the building you're in ("In VC Heights Apts,
+  Bayside") and the street you're on, read from the game itself
+* **The in-game time** - from the game's own clock, next to the street
+* **Runs inside the game** - one file, `vi_rpc.asi`, loaded from your runtime's `mods` folder or through an .asi
+  loader; no separate app to start
+* **Reads only** - it changes nothing in the game and calls none of its code
+* **Shows up with the game** - the presence appears once the game runs and clears when it closes
+* **Updates itself** - new releases download in the background and load at the next game start
 
-## Upcoming
+What it shows:
 
-* The area from the first moment of a session (today it appears once the game has shown an area name)
-* Other layers (XCL) and other game builds
+| Where you are | First line | Second line |
+| --- | --- | --- |
+| Outside, on a road | Exploring *area*, *city* | *street* · *time* |
+| Outside, off the road | Exploring *area*, *city* | *time* |
+| Inside a building | In *building*, *area* | *time* |
+| Before the game knows where you are | Playing Story Mode | Somewhere in Leonida · *time* |
+| Loading | Loading | |
 
-## How To Use
+## Requirements
 
-Run `vi-rpc.exe`, play... done! The first start offers to install it (a copy under `%LOCALAPPDATA%\Programs\GTA VI RPC`, a Start Menu shortcut, an entry in Settings > Apps to remove it); say no and it runs from where it is, and the tray menu can install it later. It sits in the system tray; right-click the icon for **Pause presence**, **Start with Windows**, **Show console**, **Check for updates**, **About** and **Quit**. Hover it to see what is being shown. Start it before or after the game; the presence appears once the game runs and clears when it closes. No account, no setup: the Discord application is the project's own.
+* GTA VI, the Xbox Series build **1.0.2.1**, running on PC under a runtime that loads .asi files, from its own `mods`
+  folder or through an .asi loader. Tested on VODKA (0.7.0 with VISE, and 0.7.6). The mod finds the game by its code;
+  on any other game build it logs it and stays out of the way.
+* The **Discord desktop app**, running on the same PC
+* **Windows 10 or 11**
 
-> **Note**
-> A layer's launcher can start it for you: add `start "" "C:\path\to\vi-rpc.exe" --exit-with-game` above the `victory.exe run ...` line; with that flag it quits when the game does.
+## Install
 
-Settings go in `vi-rpc.toml` next to the exe; every key is optional (see `vi-rpc.example.toml`): `app_id` for your own Discord application (your name and art), `auto_update`, `hide_console`, `interval`.
+1. Download `vi_rpc.zip` from [Releases](../../releases) and check its SHA-256 against `SHA256SUMS.txt`.
+2. Close the game.
+3. Copy `vi_rpc.asi` into the folder your runtime loads .asi files from:
+   * **A runtime with its own `mods` folder**: that folder (make it if it isn't there).
+   * **Other runtimes**: an .asi loader such as [VISE](https://github.com/letilav0/VISE) (its `plugins\` folder) or
+     [ViceASI](https://github.com/PEVsufferer/ViceASI) (its own folder, `plugins\` or `scripts\`).
+4. Start the game with Discord open.
 
-## Download
+**Coming from the old app (`vi-rpc.exe`, v0.3.x):** it updates itself to v0.4.0, its last version, which shows a box
+once: **Uninstall** removes the app and opens the release page, **Keep this version** leaves it working as before.
+Install the .asi as above and uninstall or quit the app, so the two don't both set your presence.
 
-You can [download](https://github.com/c4k3ss/GTA-VI-RPC/releases) the latest version for Windows.
+**Settings** go in a `vi_rpc.toml` text file next to `vi_rpc.asi`, one per line. Both are optional:
 
-**Requirements:** Windows 10/11, Discord running on your PC, a VIctory-based layer.
+* `auto_update = on` (the default) updates by itself, `ask` asks you first in a Yes / No box when the game starts,
+  and `off` never checks.
+* `auto_update_rc = off` (the default) leaves release candidates (test versions before a release) alone; `on` or
+  `ask` takes them as well. It is never freer than `auto_update`: with `auto_update = off` nothing updates.
+
+**Updates:** when the game starts, it checks this repository's latest release. A newer `vi_rpc.asi` is downloaded,
+checked against the size and SHA-256 GitHub reports for it, and put in place for the next game start; the previous one
+stays as `vi_rpc.asi.old` until the new one has run a minute. If a new version doesn't get going (it rejects your game
+build, or a few starts go by without it running a minute), the previous one comes back by itself and that version is
+skipped.
+
+**Uninstall:** delete `vi_rpc.asi` and the `vi_rpc*` files it wrote next to it.
+
+**Something wrong?** [Open an issue](../../issues) and attach `vi_rpc.log` (next to `vi_rpc.asi`); it says what the
+mod did.
+
+## What It Touches
+
+* **The running game's memory, read only:** the game's clock, the place the player is in, the street the game last
+  found under them, and the game's own text for those names. Nothing is written to the game, and no game file is
+  changed.
+* **Discord:** its local connection on your PC (the `discord-ipc` pipe), to set and clear the presence. No account,
+  no setup: the Discord application is the project's own.
+* **The internet, for updates only:** once per game start it asks GitHub's API for this repository's latest release
+  (and, with `auto_update_rc` on, its list of recent releases) and, if there is a newer one, downloads its
+  `vi_rpc.asi` from GitHub. Nothing else is fetched, and nothing is sent but a plain HTTPS request. Turned off with
+  `auto_update = off`.
+* **A message box**, only with `auto_update = ask` (or `auto_update_rc = ask`) and only when an update is out.
+* **Files next to the DLL:** `vi_rpc.log` (what it did; `vi_rpc.old.log` once it passes 1 MiB), and after an update
+  `vi_rpc.asi.old` and `vi_rpc_update.txt` for a while.
 
 ## How It Works
 
-The layer names its window `<title> | <layer> <fps> fps <ms> ms/frame <draws> draws/frame` (`VIctory`, a fork such as `VIctory-NVIDIA`, or `larp`); the draw count tells menus from the world. For a known game build, a few values are read from the running process: the clock (day, month, year, hour, minute, second) and the camera position, at fixed offsets in the game's image. The offsets are keyed by the build's hash, which the layer puts in the image's module name (`victory-image-<hash>.dll`, `larp-image-<hash>.dll`), so other builds can be added in `src/title.rs`.
+* **Finding the game:** it checks a few places in the game's code against the build it knows. On another build it
+  logs that and does nothing else.
+* **The time:** the game's own clock, read from the running game.
+* **The place:** the game keeps a record of where the player is, from the state down to the neighbourhood and the
+  building (the same names its HUD shows), and the street its road lookup last found. The mod reads those and looks
+  their names up in the game's own text, while the game runs, so it ships no game text.
+* **Discord:** its own small client for Discord's local pipe, on a thread of its own, with a timeout on every read
+  and write, so a stuck Discord never holds the game up. The presence is brought up to date every 15 seconds.
 
-The area comes from the HUD: when the game shows an area name it makes a text object for it (the name, then its font markup), owned by a string object a live widget points at; old labels lose that owner. The tool finds the heap region holding those objects once per game process (a sweep on a thread of its own, usually a few seconds; larp's gigabyte-sized heaps are looked through in 256 MiB windows) and reads it every tick for the live label. The HUD's prompts ("Turn Right") and buttons go through the same text path, so a label counts only when the game's own place-name tables list it: the game keys its text by a hash of the lowercase label and keeps, per text block, a table of those hashes sorted; the tool finds the tables once per game process (another sweep, 20 s or so, reading a few GB of the game's memory) and checks each label against them. Until the game has shown an area once in a session there is nothing to read, so the presence says "Somewhere in Leonida" until the first border.
-
-The same exe contains the scanner that found those offsets (`vi-rpc clock`, `scan`, `snap`, `diff`, ...). The scripts in `tools/` drive it; `PLAN.md` has the notes.
-
-## For Layer Developers
-
-Three ways to support it, from nothing to full:
-
-1. **Bundle it.** Ship `vi-rpc.exe` next to your launcher and start it before the game: `start "" vi-rpc.exe --exit-with-game --no-tray` in a batch file, or `Command::new("vi-rpc.exe").args(["--exit-with-game", "--no-tray"]).spawn()` in Rust. It runs once at a time and quits with the game; `--no-tray` keeps it invisible (no icon, no console, no install prompt), so your users see only your launcher. It updates itself from this repository's releases, so you never rebuild for it. Make it opt-in or opt-out as you prefer.
-2. **Keep the window title.** All the tool needs from the layer is the title `<name> | VIctory <fps> fps <ms> ms/frame <draws> draws/frame`. Keep that format and you are supported.
-3. **Tell it more.** Things the layer knows (the scene, the mission, the street) can go into `%LOCALAPPDATA%\vi-rpc\state.json`, rewritten whenever they change; the tool prefers that file over its own readings. Fields, all optional:
-   ```json
-   { "scene": "world", "mission": "Gone Fishing", "street": "Sunset Dr", "area": "Key Lento", "activity": "driving" }
-   ```
-   `mission` replaces "Playing Story Mode"; the others make the second line. A file older than ten minutes is ignored.
+Also by me: [GTA VI Spotify Radio](https://github.com/c4k3ss/GTA-VI-Spotify-Radio), a Spotify station on the game's
+radio wheel.
 
 ## Building From Source
 
-```bash
-# Prerequisites: Rust (stable), Windows
+Needs Rust (MSVC toolchain) installed through rustup. `asi/rust-toolchain.toml` pins the compiler the releases are
+built with (rustc 1.100.1).
 
-git clone https://github.com/c4k3ss/GTA-VI-RPC.git
-cd GTA-VI-RPC
-cargo build --release
-# target\release\vi-rpc.exe
 ```
+cd asi
+cargo build --release
+```
+
+The DLL is `asi/target/release/vi_rpc.dll`; rename it to `vi_rpc.asi`. The repository root still holds the old app
+(`src/`, its last version) and the memory scanner that found the clock; `tools/` and `PLAN.md` are its notes.
 
 ## License
 
-[MIT](LICENSE). VIctory and its forks are GPL-3.0; this tool contains none of their code.
+[MIT](LICENSE). Not affiliated with Rockstar Games, Take-Two Interactive or Discord. Contains no game files or game
+code.
