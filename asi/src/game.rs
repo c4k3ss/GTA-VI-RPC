@@ -8,7 +8,9 @@ use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleFileNameExW, GetModuleInformation, MODULEINFO};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-/// The in-game clock of build 1.0.2.1: day, month, year, hour, minute, second as u32, from here on. The function at
+/// The in-game clock of build 1.0.2.1: day, month, year, hour, minute, second as u32, from here on. The month counts
+/// from 0 (January = 0), as in GTA V: the weekday just before the block (Sunday = 0) only fits that way, and a month
+/// of 1 to 12 kept a game in January on "Loading" (#1). The function at
 /// image+0x59f4b70 sets this block up (its `lea rsi, [rip+...]` points at image+0x74df888), and its bytes are part of
 /// the signature: a build whose clock is elsewhere does not pass.
 pub const CLOCK: usize = 0x74df88c;
@@ -108,7 +110,7 @@ impl Clock {
         format!("{h}:{:02} {ampm}", self.minute)
     }
     fn plausible(&self) -> bool {
-        self.hour < 24 && self.minute < 60 && self.second < 60 && (1..=31).contains(&self.day) && (1..=12).contains(&self.month)
+        self.hour < 24 && self.minute < 60 && self.second < 60 && (1..=31).contains(&self.day) && self.month < 12
     }
 }
 
@@ -137,6 +139,12 @@ mod tests {
     fn no_date_is_not_a_clock() {
         assert!(!Clock { day: 0, month: 0, year: 0, hour: 0, minute: 0, second: 0 }.plausible());
         assert!(Clock { day: 21, month: 6, year: 2019, hour: 6, minute: 0, second: 0 }.plausible());
+    }
+    #[test]
+    fn january_is_month_0() {
+        assert!(Clock { day: 1, month: 0, year: 2019, hour: 2, minute: 40, second: 0 }.plausible());
+        assert!(Clock { day: 31, month: 11, year: 2019, hour: 23, minute: 59, second: 59 }.plausible());
+        assert!(!Clock { day: 1, month: 12, year: 2019, hour: 0, minute: 0, second: 0 }.plausible());
     }
     #[test]
     fn fnv1a_vectors() {
