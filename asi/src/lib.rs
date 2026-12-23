@@ -65,6 +65,58 @@ pub fn our_dir() -> std::path::PathBuf {
     our_path().parent().map(|d| d.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
+/// A path as the log shows it, without the player's Windows user name (logs get pasted into public issues): the profile
+/// folder reads %USERPROFILE%, and the name reads <user> wherever else it shows (C:\Users\<name>, Wine's \home\<name>,
+/// or any folder named like the profile).
+pub fn log_path(p: &std::path::Path) -> String {
+    let user = std::env::var("USERNAME").ok();
+    hide_user(p, std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).as_deref(), user.as_deref())
+}
+
+fn hide_user(p: &std::path::Path, home: Option<&std::path::Path>, user: Option<&str>) -> String {
+    use std::path::{Component, Prefix};
+    // \\?\C: is C: and \\?\UNC\server\share is \\server\share: the same folder either way
+    let key = |c: &Component| match c {
+        Component::Prefix(x) => match x.kind() {
+            Prefix::VerbatimDisk(d) | Prefix::Disk(d) => format!("{}:", (d as char).to_ascii_lowercase()),
+            Prefix::VerbatimUNC(s, h) | Prefix::UNC(s, h) => format!(r"\\{}\{}", s.to_string_lossy(), h.to_string_lossy()).to_lowercase(),
+            _ => c.as_os_str().to_string_lossy().to_lowercase(),
+        },
+        _ => c.as_os_str().to_string_lossy().to_lowercase(),
+    };
+    let parts: Vec<Component> = p.components().collect();
+    let hs: Vec<Component> = home.map(|h| h.components().collect()).unwrap_or_default();
+    // the profile's own folder name; a home of only a drive (or nothing) would match every path on it
+    let name = match hs.last() { Some(c @ Component::Normal(_)) => Some(key(c)), _ => None };
+    // the profile folder's name and the account name: they differ after a rename, or as C:\Users\Bob.PC
+    let names: Vec<String> = name.iter().cloned().chain(user.map(str::to_lowercase)).filter(|n| !n.is_empty()).collect();
+    let named = |n: &str| names.iter().any(|x| x == n);
+    let inside = name.is_some() && parts.len() >= hs.len() && parts.iter().zip(&hs).all(|(a, b)| key(a) == key(b));
+    let (mut out, skip) = if inside { (std::path::PathBuf::from("%USERPROFILE%"), hs.len()) } else { (std::path::PathBuf::new(), 0) };
+    let (mut normal, mut users) = (0, false);
+    for c in &parts[skip..] {
+        if let Component::Prefix(x) = c {
+            if let Prefix::UNC(s, h) | Prefix::VerbatimUNC(s, h) = x.kind() {
+                // a server or share named like the user: \\server\Bob
+                let hide = |n: &std::ffi::OsStr| {
+                    let n = n.to_string_lossy();
+                    if named(&n.to_lowercase()) { "<user>".to_string() } else { n.into_owned() }
+                };
+                out.push(format!(r"\\{}\{}", hide(s), hide(h)));
+                continue;
+            }
+        }
+        if let Component::Normal(_) = c {
+            normal += 1;
+            let k = key(c);
+            if (normal == 2 && users) || named(&k) { out.push("<user>"); continue; }
+            if normal == 1 && !inside { users = k == "users" || k == "home"; }
+        }
+        out.push(c.as_os_str());
+    }
+    out.display().to_string()
+}
+
 /// The presence thread still runs (update.rs: a new version is confirmed only then).
 pub fn presence_alive() -> bool { !PRESENCE_DOWN.load(Ordering::SeqCst) }
 
@@ -165,7 +217,7 @@ fn activity(details: &str, state: &str, start: i64) -> serde_json::Value {
 
 fn run() {
     rotate_log();
-    log(&format!("vi_rpc {} loaded from {}", env!("CARGO_PKG_VERSION"), our_dir().display()));
+    log(&format!("vi_rpc {} loaded from {}", env!("CARGO_PKG_VERSION"), log_path(&our_dir())));
     // one active copy per game process (a second one, e.g. in two loaders' folders, stays idle)
     let name: Vec<u16> = format!("Local\\vi_rpc_{}", std::process::id()).encode_utf16().chain(Some(0)).collect();
     let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
@@ -244,10 +296,15 @@ fn run() {
             update::start();
         }
         if matches!((last_clock, clock), (Some(a), Some(b)) if a != b) && place_on.is_none() {
-            let (hits, sites) = unsafe { game::matches(image, size, &place::SITES) };
-            place_on = Some(hits == sites);
-            if hits == sites { log(&format!("place names on ({hits}/{sites} code sites)")); }
-            else { log(&format!("place names off: {hits}/{sites} code sites match (another build, or a mod changed that code)")); }
+            let off = unsafe { game::differing(image, size, &place::SITES) };
+            let (hits, sites) = (place::SITES.len() - off.len(), place::SITES.len());
+            place_on = Some(off.is_empty());
+            if off.is_empty() { log(&format!("place names on ({hits}/{sites} code sites)")); }
+            else {
+                log(&format!("place names off: {hits}/{sites} code sites match (another build, or a mod changed that code)"));
+                // one line each (a log line is cut at 500 characters)
+                for o in &off { log(&format!("place code site different: {o}")); }
+            }
         }
         last_clock = clock;
         let here = if place_on == Some(true) && clock.is_some() { unsafe { here_now(image, &mut names) } } else { None };
@@ -361,5 +418,43 @@ mod tests {
         let (d, _) = show(&here(&[(4, &long_w), (5, &long_a)], None));
         assert_eq!(d.chars().count(), 128);
         assert!(d.ends_with('…'));
+    }
+}
+
+#[cfg(test)]
+mod log_path_tests {
+    use super::hide_user;
+    use std::path::Path;
+    #[test]
+    fn the_user_name_stays_out_of_the_log() {
+        let home = Some(Path::new(r"C:\Users\Bob"));
+        let cases = [
+            (r"C:\Users\Bob\AppData\Local\AmericasLauncher\plugins", home, r"%USERPROFILE%\AppData\Local\AmericasLauncher\plugins"),
+            (r"c:\users\BOB\mods", home, r"%USERPROFILE%\mods"),
+            (r"C:\Users\Bob", home, "%USERPROFILE%"),
+            (r"\\?\C:\Users\Bob\Games\mods", home, r"%USERPROFILE%\Games\mods"),
+            (r"\\?\D:\Profiles\Bob\Games\mods", Some(Path::new(r"D:\Profiles\Bob\")), r"%USERPROFILE%\Games\mods"),
+            (r"\\?\UNC\server\share\Bob\mods", Some(Path::new(r"\\server\share\Bob")), r"%USERPROFILE%\mods"),
+            (r"C:\Users\Bobby\mods", home, r"C:\Users\<user>\mods"),
+            (r"\\?\C:\Users\Alice\mods", home, r"\\?\C:\Users\<user>\mods"),
+            (r"C:\Users\Alice\Games\mods", None, r"C:\Users\<user>\Games\mods"),
+            (r"D:\Games\bob\mods", home, r"D:\Games\<user>\mods"),
+            (r"\\server\Bob\Games\mods", home, r"\\server\<user>\Games\mods"),
+            (r"\\?\UNC\nas\Bob\mods", home, r"\\nas\<user>\mods"),
+            (r"\\server\share\mods", home, r"\\server\share\mods"),
+            (r"Z:\home\deck\.wine\drive_c\users\deck\Games\mods", Some(Path::new(r"C:\users\deck")),
+             r"Z:\home\<user>\.wine\drive_c\users\<user>\Games\mods"),
+            (r"D:\Portfolio\vodka-release\v0.5.5\mods", home, r"D:\Portfolio\vodka-release\v0.5.5\mods"),
+            (r"D:\Games\Users\mods", home, r"D:\Games\Users\mods"),
+            (r"C:\Users\Bob\mods", Some(Path::new(r"C:\")), r"C:\Users\<user>\mods"),
+            (r"C:\Users\Bob\mods", Some(Path::new("")), r"C:\Users\<user>\mods"),
+        ];
+        for (p, h, want) in cases { assert_eq!(hide_user(Path::new(p), h, None), want, "{p}"); }
+        // the account name, when the profile folder is named otherwise
+        let pc = Some(Path::new(r"C:\Users\Bob.PC"));
+        assert_eq!(hide_user(Path::new(r"D:\Music\Bob\broken.flac"), pc, Some("Bob")), r"D:\Music\<user>\broken.flac");
+        assert_eq!(hide_user(Path::new(r"C:\Users\Bob.PC\mods"), pc, Some("Bob")), r"%USERPROFILE%\mods");
+        assert_eq!(hide_user(Path::new(r"\\bob\share\mods"), None, Some("Bob")), r"\\<user>\share\mods");
+        assert_eq!(hide_user(Path::new(r"D:\Games\mods"), None, Some("")), r"D:\Games\mods");
     }
 }

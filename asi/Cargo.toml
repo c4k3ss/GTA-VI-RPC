@@ -1,6 +1,6 @@
 [package]
 name = "vi_rpc"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "Discord Rich Presence for GTA VI (Xbox build 1.0.2.1 on a PC runtime), as an .asi mod"
 license = "MIT"

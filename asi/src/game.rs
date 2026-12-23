@@ -53,6 +53,49 @@ pub unsafe fn matches(base: usize, size: usize, sites: &[Site]) -> (usize, usize
     }).count();
     (hits, sites.len())
 }
+/// The sites whose bytes differ (or cannot be read), for the log: "+0x4ffe10", and where the code there starts with a
+/// jump (the usual way a mod hooks a function), the module that jump goes into. Offsets and file names only.
+pub unsafe fn differing(base: usize, size: usize, sites: &[Site]) -> Vec<String> {
+    sites.iter().filter_map(|&(rva, len, hash)| {
+        let mut b = vec![0u8; len];
+        if rva + len > size || !copy(base + rva, &mut b) { return Some(format!("+{rva:#x} unreadable")); }
+        if fnv1a(&b) == hash { return None; }
+        Some(match jump_dest(base + rva, &b, |a| u64_at(a)) {
+            Some(t) => format!("+{rva:#x} (a jump into {})", module_of(t)),
+            None => format!("+{rva:#x}"),
+        })
+    }).collect()
+}
+
+/// Where code at `at` (its first bytes `b`) jumps to, if it starts with one of the jumps hooks write: jmp rel32,
+/// jmp [rip+disp32] (the address read through `qword`), or mov rax, imm64 + jmp rax.
+fn jump_dest(at: usize, b: &[u8], qword: impl Fn(usize) -> Option<u64>) -> Option<usize> {
+    let i32_at = |i: usize| b.get(i..i + 4).map(|x| i32::from_le_bytes([x[0], x[1], x[2], x[3]]) as isize);
+    match b {
+        [0xe9, ..] => Some(at.wrapping_add(5).wrapping_add_signed(i32_at(1)?)),
+        [0xff, 0x25, ..] => qword(at.wrapping_add(6).wrapping_add_signed(i32_at(2)?)).map(|q| q as usize),
+        [0x48, 0xb8, q @ .., ] if q.len() >= 10 && q[8..10] == [0xff, 0xe0] =>
+            Some(u64::from_le_bytes(q[..8].try_into().ok()?) as usize),
+        _ => None,
+    }
+}
+
+/// The file name of the module that holds address `a` (no folder: logs get posted), or what it is otherwise.
+unsafe fn module_of(a: usize) -> String {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    // a reference of our own while its name is read: the module cannot be unloaded (and its range reused) meanwhile
+    let mut m: HMODULE = std::ptr::null_mut();
+    if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, a as *const u16, &mut m) == 0 || m.is_null() {
+        return "memory outside any module".into();
+    }
+    let mut buf = [0u16; 1024];
+    let n = GetModuleFileNameW(m, buf.as_mut_ptr(), buf.len() as u32) as usize;
+    FreeLibrary(m);
+    // none, or cut off (its last part may be a folder's name then)
+    if n == 0 || n >= buf.len() { return "a module".into(); }
+    let path = String::from_utf16_lossy(&buf[..n]);
+    match path.rsplit(['\\', '/']).next().filter(|f| !f.is_empty()) { Some(f) => f.to_string(), None => "a module".into() }
+}
 unsafe fn signature(base: usize, size: usize) -> (usize, usize) { matches(base, size, &SITES) }
 /// Most sites: a runtime or another mod may patch one or two of them.
 fn is_game((hits, sites): (usize, usize)) -> bool { hits * 4 >= sites * 3 }
@@ -151,6 +194,42 @@ mod tests {
         assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(fnv1a(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+    #[test]
+    fn hook_jumps_are_followed() {
+        let none = |_| None;
+        // jmp rel32, forward and back
+        assert_eq!(jump_dest(0x1000, &[0xe9, 0x10, 0, 0, 0, 0x90], none), Some(0x1015));
+        assert_eq!(jump_dest(0x1000, &[0xe9, 0xfb, 0xff, 0xff, 0xff], none), Some(0x1000));
+        // jmp [rip+0]: the address right after the instruction
+        let q = |a| (a == 0x1006).then_some(0x7ff8_1234_5678u64);
+        assert_eq!(jump_dest(0x1000, &[0xff, 0x25, 0, 0, 0, 0, 1, 2], q), Some(0x7ff8_1234_5678));
+        assert_eq!(jump_dest(0x1000, &[0xff, 0x25, 0, 0, 0, 0], none), None, "unreadable");
+        // mov rax, imm64; jmp rax
+        let mut b = vec![0x48, 0xb8];
+        b.extend_from_slice(&0x7ff8_0000_1000u64.to_le_bytes());
+        b.extend_from_slice(&[0xff, 0xe0, 0xcc]);
+        assert_eq!(jump_dest(0x1000, &b, none), Some(0x7ff8_0000_1000));
+        b[10] = 0x90;
+        assert_eq!(jump_dest(0x1000, &b, none), None, "mov rax without the jmp");
+        // other code, and too short
+        assert_eq!(jump_dest(0x1000, &[0x48, 0x89, 0x5c, 0x24, 0x08], none), None);
+        assert_eq!(jump_dest(0x1000, &[0xe9, 0x10], none), None);
+    }
+    #[test]
+    fn differing_sites_name_the_module_they_jump_into() {
+        // a stand-in for game code: jmp [rip+0] into this test program (the address right after it), then filler
+        let target = differing_sites_name_the_module_they_jump_into as *const () as usize;
+        let mut code = vec![0x90u8; 64];
+        code[..6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+        code[6..14].copy_from_slice(&(target as u64).to_le_bytes());
+        let base = code.as_ptr() as usize;
+        let same = fnv1a(&code[16..40]);
+        let out = unsafe { differing(base, code.len(), &[(0, 16, 0), (16, 24, same), (40, 8, 0), (60, 8, 0)]) };
+        let exe = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(out, [format!("+0x0 (a jump into {exe})"), "+0x28".to_string(), "+0x3c unreadable".to_string()]);
+        let heap = Box::new(0u64);
+        assert_eq!(unsafe { module_of(&*heap as *const u64 as usize) }, "memory outside any module");
     }
     #[test]
     fn signature_threshold() {

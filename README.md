@@ -44,7 +44,7 @@ What it shows:
 ## Requirements
 
 * GTA VI, the Xbox Series build **1.0.2.1**, running on PC under a runtime that loads .asi files, from its own `mods`
-  folder or through an .asi loader. Tested on VODKA (0.7.0 with VISE, and 0.7.6). The mod finds the game by its code;
+  folder or through an .asi loader. Tested on VODKA (0.7.0 with VISE, 0.7.6, 0.8.1, 0.9.0 and 0.9.1). The mod finds the game by its code;
   on any other game build it logs it and stays out of the way.
 * The **Discord desktop app**, running on the same PC
 * **Windows 10 or 11**
