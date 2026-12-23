@@ -24,7 +24,11 @@
 
 * **Where you are** - the area and city ("Exploring Bayside, Vice City"), the building you're in ("In VC Heights Apts,
   Bayside") and the street you're on, read from the game itself
-* **The in-game time** - from the game's own clock, next to the street
+* **What you're doing** - Exploring, Driving, Riding, Cycling, Flying, Sailing or Swimming, with the vehicle's maker
+  and model ("Riding a Nagasaki SFB 1000 through Southside")
+* **The radio station** you're listening to in a vehicle ("♪ V-Rock"), **Jason or Lucia**, your **wanted stars** and
+  the **in-game time**, on the second line
+* **Your choice of what shows** - a `streamer` look that never shows where you are, and a setting for each part
 * **Runs inside the game** - one file, `vi_rpc.asi`, loaded from your runtime's `mods` folder or through an .asi
   loader; no separate app to start
 * **Reads only** - it changes nothing in the game and calls none of its code
@@ -33,13 +37,20 @@
 
 What it shows:
 
-| Where you are | First line | Second line |
+| What you're doing | First line | Second line |
 | --- | --- | --- |
-| Outside, on a road | Exploring *area*, *city* | *street* · *time* |
-| Outside, off the road | Exploring *area*, *city* | *time* |
-| Inside a building | In *building*, *area* | *time* |
-| Before the game knows where you are | Playing Story Mode | Somewhere in Leonida · *time* |
+| On foot, on a road | Exploring *area*, *city* | *Jason or Lucia* · *street* · *time* |
+| On foot, off the road | Exploring *area*, *city* | *Jason or Lucia* · *time* |
+| Inside a building | In *building*, *area* | *Jason or Lucia* · *time* |
+| In a vehicle | Driving a *vehicle* through *area* | *Jason or Lucia* · *street* · *time* |
+| In a vehicle, the radio on | Driving a *vehicle* through *area* | *Jason or Lucia* · ♪ *station* · *time* |
+| Swimming | Swimming in *area*, *city* | *Jason or Lucia* · *time* |
+| Wanted by the police | as above | as above · Wanted ★★ |
+| Before the game knows where you are | Exploring Leonida | *Jason or Lucia* · *time* |
 | Loading | Loading | |
+
+On a motorbike or scooter it says Riding, on a bicycle Cycling, in the air Flying over and on water Sailing in. The
+[settings](#install) leave parts out.
 
 ## Requirements
 
@@ -63,7 +74,21 @@ What it shows:
 once: **Uninstall** removes the app and opens the release page, **Keep this version** leaves it working as before.
 Install the .asi as above and uninstall or quit the app, so the two don't both set your presence.
 
-**Settings** go in a `vi_rpc.toml` text file next to `vi_rpc.asi`, one per line. Both are optional:
+**Settings** go in a `vi_rpc.toml` text file next to `vi_rpc.asi`, one per line. All of them are optional. What the
+presence shows changes within a few seconds of saving the file, even while you play:
+
+* `look = default` shows everything below but the button; `minimal` shows only the area and what you're doing;
+  `streamer` never shows where you are (no area, building, city or street).
+* `show_place`, `show_city`, `show_street`, `show_time`, `show_character`, `show_wanted`, `show_activity`,
+  `show_vehicle`, `show_radio` and `show_elapsed`, each `= true` or `= false`, turn one part on or off over the look:
+  the area and building, the city after the area, the street, the in-game time, Jason or Lucia, the wanted stars, what
+  you're doing (Exploring, Driving, Riding, Cycling, Flying, Sailing, Swimming), the vehicle's name, the radio station
+  you're listening to in a vehicle (in the street's place) and the time played.
+* `show_button = true` adds a "Get the mod" button that links here. Others see it; Discord doesn't let you click your
+  own.
+* `clock = 24h` shows the in-game time as 17:05 instead of 5:05 PM.
+
+Updates:
 
 * `auto_update = on` (the default) updates by itself, `ask` asks you first in a Yes / No box when the game starts,
   and `off` never checks.
@@ -83,9 +108,10 @@ mod did.
 
 ## What It Touches
 
-* **The running game's memory, read only:** the game's clock, the place the player is in, the street the game last
-  found under them, and the game's own text for those names. Nothing is written to the game, and no game file is
-  changed.
+* **The running game's memory, read only:** the game's clock, the place the player is in and the street the game
+  last found under them, the character being played, the wanted level, the vehicle the player is in (its kind and the
+  text keys of its name and maker), whether the player is swimming, the station of the vehicle's radio, and the
+  game's own text for those names. Nothing is written to the game, and no game file is changed.
 * **Discord:** its local connection on your PC (the `discord-ipc` pipe), to set and clear the presence. No account,
   no setup: the Discord application is the project's own.
 * **The internet, for updates only:** once per game start it asks GitHub's API for this repository's latest release
@@ -93,7 +119,7 @@ mod did.
   `vi_rpc.asi` from GitHub. Nothing else is fetched, and nothing is sent but a plain HTTPS request. Turned off with
   `auto_update = off`.
 * **A message box**, only with `auto_update = ask` (or `auto_update_rc = ask`) and only when an update is out.
-* **Files next to the DLL:** `vi_rpc.log` (what it did; `vi_rpc.old.log` once it passes 1 MiB), and after an update
+* **Files next to the DLL:** `vi_rpc.toml` (your settings, only read), `vi_rpc.log` (what it did; `vi_rpc.old.log` once it passes 1 MiB), and after an update
   `vi_rpc.asi.old` and `vi_rpc_update.txt` for a while.
 
 ## How It Works
@@ -104,8 +130,18 @@ mod did.
 * **The place:** the game keeps a record of where the player is, from the state down to the neighbourhood and the
   building (the same names its HUD shows), and the street its road lookup last found. The mod reads those and looks
   their names up in the game's own text, while the game runs, so it ships no game text.
+* **What you're doing:** the game's own records of the player: whether they sit in a vehicle and what kind it is,
+  Jason or Lucia, the wanted level and whether they swim. The vehicle's name and maker, and the radio station's name,
+  are the game's own text too.
+* **Each part on its own:** every part checks the places in the game's code that use its data, and only a part whose
+  places differ turns off. The log says which parts are on.
 * **Discord:** its own small client for Discord's local pipe, on a thread of its own, with a timeout on every read
-  and write, so a stuck Discord never holds the game up. The presence is brought up to date every 15 seconds.
+  and write, so a stuck Discord never holds the game up. Something new shows within about 5 seconds, and the presence is sent
+  again every 15 seconds.
+
+Thanks to IkBrian's [VI-Presence](https://github.com/IkBrian/VI-Presence) (MIT), which found where the game keeps
+the character, wanted level, vehicle and swimming. We checked each one against the game's own code and in the game
+before using it.
 
 Also by me: [GTA VI Spotify Radio](https://github.com/c4k3ss/GTA-VI-Spotify-Radio), a Spotify station on the game's
 radio wheel.

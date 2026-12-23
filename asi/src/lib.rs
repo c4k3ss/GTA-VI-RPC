@@ -7,6 +7,11 @@
 mod discord;
 mod game;
 mod place;
+mod player;
+mod radio;
+#[cfg(feature = "research")]
+mod research;
+mod settings;
 mod text;
 mod update;
 
@@ -21,8 +26,15 @@ use windows_sys::Win32::System::Threading::{CreateMutexW, CreateThread};
 
 /// The Discord application "Grand Theft Auto VI" (its art: the large image "game").
 const APP_ID: &str = "1575527746090565632";
-/// How often the presence is brought up to date. Discord takes at most 5 updates in 20 s.
+/// How often the game is read. Discord takes at most 5 updates in 20 s: something new goes out at once, but no sooner
+/// than MIN_GAP after the last update, and the same presence goes out again every TICK.
+const SAMPLE: Duration = Duration::from_secs(2);
+const MIN_GAP: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_secs(15);
+/// The clock counts as stopped once it has not moved for this long (it may move in steps longer than SAMPLE).
+const STOPPED_AFTER: Duration = Duration::from_secs(6);
+/// The project's page, for the optional button.
+const PAGE: &str = "https://github.com/c4k3ss/GTA-VI-RPC";
 
 static mut OUR_MODULE: HMODULE = std::ptr::null_mut();
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -149,7 +161,7 @@ fn unix_now() -> i64 {
 }
 
 /// The names at the player's place, per slot of place.rs (None: empty, skipped, or no name found), and the street.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Here { slots: [Option<String>; place::SLOT_COUNT], street: Option<String> }
 
 /// Slots that name the building or room the player is in, first one wins (the HUD shows 9 before 11; a business,
@@ -163,18 +175,72 @@ const WIDER: [usize; 4] = [5, 4, 3, 1];
 fn same(a: &str, b: &str) -> bool { a.to_lowercase() == b.to_lowercase() }
 fn inside(outer: &str, inner: &str) -> bool { outer.to_lowercase().contains(&inner.to_lowercase()) }
 
-/// The first line for a place: "In <building>, <area>", "Exploring <area>, <wider>" or "Exploring <area>"; None when
-/// no slot has a name.
-fn place_line(here: &Here) -> Option<String> {
-    let building = BUILDING.iter().find_map(|&i| here.slots[i].as_deref());
+/// What the player does, as the first line words it before the place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Doing { Foot, Drive, Ride, Cycle, Fly, Sail, Swim }
+
+impl Doing {
+    /// The verb, and the word between it (or the vehicle) and the place.
+    fn words(self) -> (&'static str, &'static str) {
+        match self {
+            Doing::Foot => ("Exploring", ""), Doing::Drive => ("Driving", "through"), Doing::Ride => ("Riding", "through"),
+            Doing::Cycle => ("Cycling", "through"), Doing::Fly => ("Flying", "over"), Doing::Sail => ("Sailing", "in"),
+            Doing::Swim => ("Swimming", "in"),
+        }
+    }
+}
+
+/// "a" or "an" before a vehicle's name, as it is said: an Annis, a Nagasaki; a '90 ("ninety"), an '80 ("eighty"), an
+/// '07 ("oh-seven"), an '11 ("eleven").
+fn article(name: &str) -> &'static str {
+    let c: Vec<char> = name.chars().take(3).collect();
+    match c.as_slice() {
+        ['\'', a, b] if a.is_ascii_digit() && b.is_ascii_digit() =>
+            if *a == '8' || *a == '0' || (*a == '1' && (*b == '1' || *b == '8')) { "an" } else { "a" },
+        [first, ..] if "AEIOUÜaeiouü".contains(*first) => "an",
+        _ => "a",
+    }
+}
+
+/// A vehicle as the presence names it: its maker before its name, after the year if the name starts with one
+/// ("'90 Elegy" by Annis: "'90 Annis Elegy"); the name alone when there is no maker or the name already has it.
+fn vehicle_name(name: &str, maker: Option<&str>) -> String {
+    let Some(m) = maker.filter(|m| !m.is_empty() && !inside(name, m)) else { return name.to_string() };
+    match name.split_once(' ') {
+        Some((year, rest)) if year.len() == 3 && year.starts_with('\'') && year[1..].bytes().all(|b| b.is_ascii_digit()) =>
+            format!("{year} {m} {rest}"),
+        _ => format!("{m} {name}"),
+    }
+}
+
+/// What the presence is made of, read each SAMPLE. None: not known (that part is off, or cannot be read now).
+#[derive(Default)]
+struct View {
+    clock: Option<game::Clock>,
+    here: Option<Here>,
+    doing: Option<Doing>,
+    /// the vehicle's name, as vehicle_name gives it
+    vehicle: Option<String>,
+    /// the radio station's name
+    station: Option<String>,
+    lead: Option<player::Lead>,
+    wanted: Option<u32>,
+}
+
+/// The first line for a place: "In <building>, <area>" on foot, else "<verb> <area>, <wider>" or "<verb> <area>" (no
+/// verb: the place alone; `city` off: no wider place; `verb` names the vehicle: the area alone, it is long enough);
+/// None when no slot has a name.
+fn place_line(here: &Here, verb: Option<&str>, on_foot: bool, city: bool) -> Option<String> {
+    let building = BUILDING.iter().find_map(|&i| here.slots[i].as_deref()).filter(|_| on_foot);
     let area = AREA.iter().find_map(|&i| here.slots[i].as_deref().map(|n| (i, n)));
     match (building, area) {
         (Some(b), Some((_, a))) if !same(a, b) => Some(format!("In {b}, {a}")),
         (Some(b), _) => Some(format!("In {b}")),
         (None, Some((ai, a))) => {
             // the next coarser level, unless its name is already in the area's (a sub-county named after its county)
-            let wider = WIDER.iter().filter(|&&i| i < ai).find_map(|&i| here.slots[i].as_deref().filter(|w| !inside(a, w)));
-            Some(match wider { Some(w) => format!("Exploring {a}, {w}"), None => format!("Exploring {a}") })
+            let wider = WIDER.iter().filter(|&&i| city && i < ai).find_map(|&i| here.slots[i].as_deref().filter(|w| !inside(a, w)));
+            let place = match wider { Some(w) => format!("{a}, {w}"), None => a.to_string() };
+            Some(match verb { Some(v) => format!("{v} {place}"), None => place })
         }
         (None, None) => None,
     }
@@ -183,18 +249,38 @@ fn place_line(here: &Here) -> Option<String> {
 /// Discord takes at most 128 characters a line.
 fn cut(s: String) -> String { if s.chars().count() <= 128 { s } else { s.chars().take(127).chain(Some('…')).collect() } }
 
-/// What the presence says: (details, state, what the log names: the place and street, without the clock).
-fn presence_text(clock: Option<game::Clock>, here: Option<&Here>) -> (String, String, String) {
-    let Some(c) = clock else { return ("Loading".into(), String::new(), String::new()) };
-    let time = c.text_12h();
-    match here.and_then(|h| place_line(h).map(|l| (l, h.street.clone()))) {
-        Some((line, street)) => {
-            let shown = format!("{line} | {}", street.as_deref().unwrap_or("-"));
-            let state = match street { Some(s) => format!("{s} · {time}"), None => time };
-            (cut(line), cut(state), shown)
-        }
-        None => ("Playing Story Mode".into(), format!("Somewhere in Leonida · {time}"), "Playing Story Mode | -".into()),
-    }
+/// What the presence says: (details, state, the same without the in-game time: what the log shows, and what tells
+/// whether there is anything new to send).
+fn presence_text(v: &View, s: &settings::Settings) -> (String, String, String) {
+    let Some(c) = v.clock else { return ("Loading".into(), String::new(), "Loading".into()) };
+    let doing = v.doing.unwrap_or(Doing::Foot);
+    let (word, prep) = doing.words();
+    let vehicle = v.vehicle.as_deref().filter(|_| s.vehicle && s.activity && doing != Doing::Foot && doing != Doing::Swim);
+    // "Driving through", "Exploring"; with the vehicle "Driving a '90 Annis Elegy through"
+    let verb = s.activity.then(|| match vehicle {
+        Some(n) => format!("{word} {} {n} {prep}", article(n)),
+        None => [word, prep].iter().filter(|w| !w.is_empty()).copied().collect::<Vec<_>>().join(" "),
+    });
+    let city = s.city && vehicle.is_none();
+    let line = v.here.as_ref().filter(|_| s.place).and_then(|h| place_line(h, verb.as_deref(), doing == Doing::Foot, city));
+    let details = cut(match (line, verb) {
+        (Some(l), _) => l,
+        // no place: "Driving a '90 Annis Elegy", "Exploring Leonida"
+        (None, Some(verb)) if vehicle.is_some() => verb.strip_suffix(prep).unwrap_or(&verb).trim_end().to_string(),
+        (None, Some(verb)) => format!("{verb} Leonida"),
+        (None, None) => "Playing Story Mode".into(),
+    });
+    let lead = v.lead.filter(|_| s.character).map(|l| l.name().to_string());
+    // the station the player listens to takes the street's place: one or the other keeps the line short
+    let station = v.station.as_ref().filter(|_| s.radio).map(|n| format!("♪ {n}"));
+    let street = station.or_else(|| v.here.as_ref().and_then(|h| h.street.clone()).filter(|_| s.street));
+    let wanted = v.wanted.filter(|&w| w > 0 && s.wanted).map(|w| format!("Wanted {}", "★".repeat(w as usize)));
+    let time = s.time.then(|| if s.clock_24h { c.text_24h() } else { c.text_12h() });
+    let line2 = |time: Option<String>| {
+        [lead.clone(), street.clone(), time, wanted.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    };
+    let key = match line2(None) { k if k.is_empty() => format!("{details} | -"), k => format!("{details} | {k}") };
+    (details, cut(line2(time)), key)
 }
 
 /// The names at the player's place now; None when the place cannot be read.
@@ -205,13 +291,80 @@ unsafe fn here_now(image: usize, names: &mut text::Names) -> Option<(place::Plac
     Some((p, h))
 }
 
-fn activity(details: &str, state: &str, start: i64) -> serde_json::Value {
+/// Which parts the presence may read: each only where all the game code that uses its data is as build 1.0.2.1 has
+/// it. Decided once, when the clock first runs (the world is loaded, the code long in place).
+struct Gates { ped: bool, place: bool, lead: bool, wanted: bool, vehicle: bool, names: bool, swim: bool, radio: bool }
+
+impl Gates {
+    unsafe fn check(image: usize, size: usize) -> Gates {
+        // the ped's code and the text's, which several parts need: what differs there is logged once (one line each:
+        // a log line is cut at 500 characters)
+        let ped_off = game::differing(image, size, &player::PED_SITES);
+        for o in &ped_off { log(&format!("player code site different: {o}")); }
+        let text_off = game::differing(image, size, &text::SITES);
+        for o in &text_off { log(&format!("text code site different: {o}")); }
+        let gate = |what: &str, ped: bool, text: bool, own: &[&[game::Site]]| {
+            let own: Vec<game::Site> = own.concat();
+            let off = game::differing(image, size, &own);
+            let mut n = own.len();
+            let mut bad = off.len();
+            if ped { n += player::PED_SITES.len(); bad += ped_off.len(); }
+            if text { n += text::SITES.len(); bad += text_off.len(); }
+            let hits = n - bad;
+            if bad == 0 { log(&format!("{what} on ({hits}/{n} code sites)")); } else {
+                log(&format!("{what} off: {hits}/{n} code sites match (another build, or a mod changed that code)"));
+                for o in &off { log(&format!("{what} code site different: {o}")); }
+            }
+            bad == 0
+        };
+        Gates {
+            ped: ped_off.is_empty(),
+            place: gate("place names", true, true, &[&place::SITES]),
+            lead: gate("character", false, false, &[&player::LEAD_SITES]),
+            wanted: gate("wanted level", true, false, &[&player::WANTED_SITES]),
+            vehicle: gate("vehicle", true, false, &[&player::VEHICLE_SITES]),
+            names: gate("vehicle names", true, true, &[&player::VEHICLE_SITES, &player::NAME_SITES]),
+            swim: gate("swimming", true, false, &[&player::SWIM_SITES]),
+            radio: gate("radio station", false, true, &[&radio::SITES]),
+        }
+    }
+}
+
+/// What the player does now, and the vehicle they sit in; None when it cannot be told (its parts are off, or the
+/// vehicle cannot be read).
+unsafe fn doing(image: usize, ped: usize, g: &Gates) -> Option<(Doing, Option<usize>)> {
+    let swims = || g.swim && player::swimming(image, ped) == Some(true);
+    if !g.vehicle { return swims().then_some((Doing::Swim, None)); }
+    Some(match player::vehicle(image, ped)? {
+        Some((v, kind)) => (match player::travel(kind) {
+            player::Travel::Land => Doing::Drive,
+            player::Travel::Bike => Doing::Ride,
+            player::Travel::Bicycle => Doing::Cycle,
+            player::Travel::Air => Doing::Fly,
+            player::Travel::Water => Doing::Sail,
+        }, Some(v)),
+        None if swims() => (Doing::Swim, None),
+        None => (Doing::Foot, None),
+    })
+}
+
+/// A vehicle's name from the game's text; None when its model or either name cannot be read.
+unsafe fn vehicle_now(image: usize, vehicle: usize, names: &mut text::Names) -> Option<String> {
+    let (name, maker) = player::vehicle_keys(image, vehicle)?;
+    let name = names.get(image, name)?;
+    // a maker key the text has no name for: the name alone
+    let maker = if maker == 0 { None } else { names.get(image, maker) };
+    Some(vehicle_name(&name, maker.as_deref()))
+}
+
+fn activity(details: &str, state: &str, start: Option<i64>, button: bool) -> serde_json::Value {
     let mut a = serde_json::json!({
         "details": details,
-        "timestamps": { "start": start },
         "assets": { "large_image": "game", "large_text": "Grand Theft Auto VI" },
     });
+    if let Some(t) = start { a["timestamps"] = serde_json::json!({ "start": t }); }
     if !state.is_empty() { a["state"] = state.into(); } // Discord wants 2 to 128 characters, or no state at all
+    if button { a["buttons"] = serde_json::json!([{ "label": "Get the mod", "url": PAGE }]); }
     a
 }
 
@@ -261,13 +414,20 @@ fn run() {
         std::thread::sleep(Duration::from_secs(1));
     };
     if !unsafe { game::copy(image + game::CLOCK, &mut [0u8; 24]) } { log("the clock is not readable; no presence"); return; }
-    // the place: decided once the clock runs (the world is loaded, the code long in place), and only where every piece
-    // of code that uses its data is as expected
-    let mut place_on: Option<bool> = None;
+    let mut gates: Option<Gates> = None;
     let mut names = text::Names::default();
     let mut last_slots: Option<[u32; place::SLOT_COUNT]> = None;
     let mut place_readable: Option<bool> = None;
     let mut last_logged = String::new();
+    // vi_rpc.toml, read again when its time or size changes. Until it has been read (or found missing), the presence
+    // never shows where the player is: a streamer's file that cannot be read yet must not fall back to the default look.
+    let toml = our_dir().join("vi_rpc.toml");
+    let mut cfg = settings::Settings::of(settings::Look::Streamer);
+    // the file as last seen: None missing, else its time and size
+    type Stamp = Option<(Option<std::time::SystemTime>, u64)>;
+    let mut toml_seen: Option<Stamp> = None;
+    let mut toml_last: Option<Stamp> = None;
+    let mut toml_unreadable = false;
 
     let pid = std::process::id();
     let mut ipc: Option<discord::Client> = None;
@@ -275,40 +435,83 @@ fn run() {
     let mut backoff = 5u64;
     let mut last_err = String::new();
     let mut sent = false;
+    // what Discord was last sent (without the in-game time), and when
+    let mut sent_key: Option<String> = None;
+    let mut sent_at: Option<Instant> = None;
     let mut last_clock: Option<game::Clock> = None;
     let mut clock_running: Option<bool> = None;
+    let mut clock_moved: Option<Instant> = None;
     let mut started = false;
     loop {
+        let look = |p: &std::path::Path| -> Option<Stamp> {
+            match std::fs::metadata(p) {
+                Ok(m) => Some(Some((m.modified().ok(), m.len()))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+                Err(_) => None, // cannot tell now: looked at again next time
+            }
+        };
+        let stamp = look(&toml);
+        // a change counts once the file has stayed the same for one SAMPLE: a file being saved (empty for a moment, or
+        // gone while an editor replaces it) is never taken half-written, which could show a streamer's place
+        let settled = stamp.is_some() && toml_last == stamp;
+        toml_last = stamp;
+        if let Some(stamp) = stamp.filter(|s| settled && toml_seen.as_ref() != Some(s)) {
+            // a file that cannot be read now is read again next time
+            let text = match stamp {
+                None => Some(String::new()),
+                Some(_) => match std::fs::read_to_string(&toml) {
+                    // the file as read must still be the one that stayed the same: one saved (or emptied) between the
+                    // look and the read waits for the next settled look
+                    Ok(t) if look(&toml) == Some(stamp) => Some(t),
+                    Ok(_) => { toml_last = None; None }
+                    Err(e) => {
+                        if !toml_unreadable {
+                            log(&format!("vi_rpc.toml cannot be read ({e}); trying again{}", if toml_seen.is_none() {
+                                ", and where you are stays hidden until it is read" } else { "" }));
+                            toml_unreadable = true;
+                        }
+                        None
+                    }
+                },
+            };
+            if let Some(text) = text {
+                toml_unreadable = false;
+                let (s, bad) = settings::parse(&text);
+                for b in &bad { log(&format!("vi_rpc.toml: \"{b}\" is not a value it takes; the look's own is used")); }
+                if toml_seen.is_none() || s != cfg { log(&format!("presence settings: {}", s.summary())); sent_key = None; }
+                cfg = s;
+                toml_seen = Some(stamp);
+            }
+        }
         let clock = unsafe { game::clock(image) };
-        // research for the next step (paused / cutscene): does the clock stop? Logged when that changes.
-        if let (Some(a), Some(b)) = (last_clock, clock) {
-            let running = a != b;
+        let moved = matches!((last_clock, clock), (Some(a), Some(b)) if a != b);
+        // research for a later step (paused / cutscene): does the clock stop? Logged when that changes. Stopped = not
+        // moved for STOPPED_AFTER (the reads come faster than it may step).
+        if moved { clock_moved = Some(Instant::now()); }
+        if let (Some(_), Some(b)) = (last_clock, clock) {
+            let running = clock_moved.is_some_and(|t| t.elapsed() < STOPPED_AFTER);
             if clock_running != Some(running) {
                 log(&format!("game clock {} ({})", if running { "running" } else { "stopped" }, b.text_12h()));
                 clock_running = Some(running);
             }
+        } else if clock.is_none() {
+            clock_running = None;
         }
         // the clock runs: the game is in the world. A just-updated version counts this start (update.rs) and, once it has
         // run a minute from here, is confirmed.
-        if matches!((last_clock, clock), (Some(a), Some(b)) if a != b) && !started {
+        if moved && !started {
             started = true;
+            #[cfg(feature = "research")]
+            research::start(image, size);
             if !update::on_start() { return; }
             update::start();
         }
-        if matches!((last_clock, clock), (Some(a), Some(b)) if a != b) && place_on.is_none() {
-            let off = unsafe { game::differing(image, size, &place::SITES) };
-            let (hits, sites) = (place::SITES.len() - off.len(), place::SITES.len());
-            place_on = Some(off.is_empty());
-            if off.is_empty() { log(&format!("place names on ({hits}/{sites} code sites)")); }
-            else {
-                log(&format!("place names off: {hits}/{sites} code sites match (another build, or a mod changed that code)"));
-                // one line each (a log line is cut at 500 characters)
-                for o in &off { log(&format!("place code site different: {o}")); }
-            }
-        }
+        if moved && gates.is_none() { gates = Some(unsafe { Gates::check(image, size) }); }
         last_clock = clock;
-        let here = if place_on == Some(true) && clock.is_some() { unsafe { here_now(image, &mut names) } } else { None };
-        if place_on == Some(true) && clock.is_some() && place_readable != Some(here.is_some()) {
+        let g = gates.as_ref().filter(|_| clock.is_some());
+        let place_on = g.is_some_and(|g| g.place);
+        let here = if place_on { unsafe { here_now(image, &mut names) } } else { None };
+        if place_on && place_readable != Some(here.is_some()) {
             log(if here.is_some() { "place readable" } else { "place not readable (no player ped, or its place data does not check out)" });
             place_readable = Some(here.is_some());
         }
@@ -319,13 +522,38 @@ fn run() {
                 last_slots = Some(p.slots);
             }
         }
-        let (details, state, place) = presence_text(clock, here.as_ref().map(|(_, h)| h));
+        let ped = g.filter(|g| g.ped).and_then(|_| unsafe { player::ped(image) });
+        let now = match (g, ped) { (Some(g), Some(p)) => unsafe { doing(image, p, g) }, _ => None };
+        let vehicle = match (g, now) {
+            (Some(g), Some((_, Some(v)))) if g.names && cfg.vehicle => unsafe { vehicle_now(image, v, &mut names) },
+            _ => None,
+        };
+        let view = View {
+            clock,
+            here: here.map(|(_, h)| h),
+            doing: now.map(|n| n.0),
+            vehicle,
+            // only in a vehicle: on foot or swimming no radio is heard, whatever the radio object still holds
+            station: match (g, now) {
+                (Some(g), Some((d, _))) if g.radio && cfg.radio && !matches!(d, Doing::Foot | Doing::Swim) => unsafe {
+                    radio::station_key(image).and_then(|k| {
+                        if k == radio::OURS { Some(radio::OURS_NAME.to_string()) } else { names.get(image, k) }
+                    })
+                },
+                _ => None,
+            },
+            lead: g.filter(|g| g.lead).and_then(|_| unsafe { player::lead(image) }),
+            wanted: match (g, ped) { (Some(g), Some(p)) if g.wanted => unsafe { player::wanted(image, p) }, _ => None },
+        };
+        let (details, state, key) = presence_text(&view, &cfg);
         // what is shown, logged when it changes (Discord connected or not; the clock is left out)
-        let shown = if place.is_empty() { details.clone() } else { place };
-        if shown != last_logged { log(&format!("presence: {shown}")); last_logged = shown; }
+        if key != last_logged { log(&format!("presence: {key}")); last_logged = key.clone(); }
         if ipc.is_none() && Instant::now() >= next_try {
             match discord::Client::connect(APP_ID) {
-                Ok(c) => { log("connected to Discord"); ipc = Some(c); backoff = 5; last_err.clear(); sent = false; }
+                Ok(c) => {
+                    log("connected to Discord");
+                    ipc = Some(c); backoff = 5; last_err.clear(); sent = false; sent_at = None; sent_key = None;
+                }
                 Err(e) => {
                     if e != last_err { log(&format!("Discord not reachable: {e} (trying again every minute at most)")); last_err = e; }
                     next_try = Instant::now() + Duration::from_secs(backoff);
@@ -333,8 +561,16 @@ fn run() {
                 }
             }
         }
-        if let Some(c) = ipc.as_mut() {
-            match c.set_activity(pid, Some(activity(&details, &state, start))) {
+        // something new goes out at once (at most one update every MIN_GAP); the same again every TICK, which keeps the
+        // in-game time current and notices a Discord that has gone
+        let due = match sent_at {
+            None => true,
+            Some(t) => t.elapsed() >= TICK || (sent_key.as_deref() != Some(key.as_str()) && t.elapsed() >= MIN_GAP),
+        };
+        if let Some(c) = ipc.as_mut().filter(|_| due) {
+            sent_at = Some(Instant::now());
+            sent_key = Some(key);
+            match c.set_activity(pid, Some(activity(&details, &state, cfg.elapsed.then_some(start), cfg.button))) {
                 Ok(()) => { if !sent { log(&format!("presence sent to Discord: {last_logged}")); sent = true; } }
                 Err(discord::Error::Rejected(m)) => {
                     let e = format!("Discord rejected the presence: {m}");
@@ -347,7 +583,7 @@ fn run() {
                 }
             }
         }
-        std::thread::sleep(TICK);
+        std::thread::sleep(SAMPLE);
     }
 }
 
@@ -369,17 +605,27 @@ pub unsafe extern "system" fn DllMain(hinst: HINSTANCE, reason: u32, _: *mut cor
 #[cfg(test)]
 mod tests {
     use super::*;
+    use settings::Settings;
+    const C: game::Clock = game::Clock { day: 21, month: 6, year: 2019, hour: 17, minute: 17, second: 0 };
+    fn view(clock: Option<game::Clock>, here: Option<Here>) -> View { View { clock, here, ..Default::default() } }
+
     #[test]
     fn presence_lines() {
-        let c = game::Clock { day: 21, month: 6, year: 2019, hour: 17, minute: 17, second: 0 };
-        let (d, s, p) = presence_text(Some(c), None);
-        assert_eq!((d.as_str(), s.as_str(), p.as_str()), ("Playing Story Mode", "Somewhere in Leonida · 5:17 PM", "Playing Story Mode | -"));
-        assert_eq!(presence_text(None, None), ("Loading".to_string(), String::new(), String::new()));
+        let d = Settings::default();
+        assert_eq!(presence_text(&view(Some(C), None), &d), ("Exploring Leonida".into(), "5:17 PM".into(), "Exploring Leonida | -".into()));
+        assert_eq!(presence_text(&view(None, None), &d), ("Loading".into(), String::new(), "Loading".into()));
         // a place with no names at all reads like no place
-        assert_eq!(presence_text(Some(c), Some(&Here::default())).0, "Playing Story Mode");
-        let a = activity("Loading", "", 100);
-        assert!(a.get("state").is_none());
+        assert_eq!(presence_text(&view(Some(C), Some(Here::default())), &d).0, "Exploring Leonida");
+        // no activity and no place
+        let (s, _) = settings::parse("show_activity = off");
+        assert_eq!(presence_text(&view(Some(C), None), &s).0, "Playing Story Mode");
+        let a = activity("Loading", "", Some(100), false);
+        assert!(a.get("state").is_none() && a.get("buttons").is_none());
         assert_eq!(a["assets"]["large_image"], "game");
+        assert_eq!(a["timestamps"]["start"], 100);
+        let a = activity("Exploring Leonida", "5:17 PM", None, true);
+        assert!(a.get("timestamps").is_none());
+        assert_eq!((a["buttons"][0]["label"].as_str(), a["buttons"][0]["url"].as_str()), (Some("Get the mod"), Some(PAGE)));
     }
 
     /// Made-up names (no game text in the repo).
@@ -390,8 +636,7 @@ mod tests {
     }
     #[test]
     fn place_layout() {
-        let c = game::Clock { day: 1, month: 1, year: 2020, hour: 17, minute: 17, second: 0 };
-        let show = |h: &Here| { let (d, s, _) = presence_text(Some(c), Some(h)); (d, s) };
+        let show = |h: &Here| { let (d, s, _) = presence_text(&view(Some(C), Some(h.clone())), &Settings::default()); (d, s) };
         // a neighbourhood in a city, on a street
         let city = here(&[(0, "Statia"), (1, "Bay County"), (4, "Port Mira"), (5, "Old Mill")], Some("NE 2nd St"));
         assert_eq!(show(&city), ("Exploring Old Mill, Port Mira".into(), "NE 2nd St · 5:17 PM".into()));
@@ -418,6 +663,84 @@ mod tests {
         let (d, _) = show(&here(&[(4, &long_w), (5, &long_a)], None));
         assert_eq!(d.chars().count(), 128);
         assert!(d.ends_with('…'));
+    }
+
+    #[test]
+    fn what_the_player_does_and_the_looks() {
+        use player::Lead::{Jason, Lucia};
+        let city = here(&[(4, "Port Mira"), (5, "Old Mill"), (11, "Dot Gallery")], Some("NE 2nd St"));
+        let v = |doing, lead, wanted| View {
+            clock: Some(C), here: Some(city.clone()), doing: Some(doing), lead, wanted, vehicle: None, station: None
+        };
+        let d = Settings::default();
+        let line = |v: &View, s: &Settings| presence_text(v, s).0;
+        // on foot the building; in a vehicle or the water, the area
+        assert_eq!(line(&v(Doing::Foot, None, None), &d), "In Dot Gallery, Old Mill");
+        assert_eq!(line(&v(Doing::Drive, None, None), &d), "Driving through Old Mill, Port Mira");
+        assert_eq!(line(&v(Doing::Fly, None, None), &d), "Flying over Old Mill, Port Mira");
+        assert_eq!(line(&v(Doing::Sail, None, None), &d), "Sailing in Old Mill, Port Mira");
+        assert_eq!(line(&v(Doing::Swim, None, None), &d), "Swimming in Old Mill, Port Mira");
+        assert_eq!(line(&v(Doing::Ride, None, None), &d), "Riding through Old Mill, Port Mira");
+        assert_eq!(line(&v(Doing::Cycle, None, None), &d), "Cycling through Old Mill, Port Mira");
+        // the second line: lead, street, time, wanted; the key leaves the time out
+        let (_, s, k) = presence_text(&v(Doing::Drive, Some(Lucia), Some(2)), &d);
+        assert_eq!(s, "Lucia · NE 2nd St · 5:17 PM · Wanted ★★");
+        assert_eq!(k, "Driving through Old Mill, Port Mira | Lucia · NE 2nd St · Wanted ★★");
+        assert_eq!(presence_text(&v(Doing::Foot, Some(Jason), Some(0)), &d).1, "Jason · NE 2nd St · 5:17 PM");
+        // minimal: the area and what the player does
+        let (m, _) = settings::parse("look = minimal");
+        assert_eq!(presence_text(&v(Doing::Drive, Some(Jason), Some(2)), &m),
+                   ("Driving through Old Mill".into(), String::new(), "Driving through Old Mill | -".into()));
+        // streamer: never where
+        let (st, _) = settings::parse("look = streamer");
+        assert_eq!(presence_text(&v(Doing::Drive, Some(Jason), Some(1)), &st),
+                   ("Driving through Leonida".into(), "Jason · 5:17 PM · Wanted ★".into(), "Driving through Leonida | Jason · Wanted ★".into()));
+        assert_eq!(line(&v(Doing::Foot, None, None), &st), "Exploring Leonida");
+        // 24 h, and no activity: the place alone
+        let (t, _) = settings::parse("clock = 24h\nshow_activity = off");
+        assert_eq!(presence_text(&v(Doing::Drive, None, None), &t).0, "Old Mill, Port Mira");
+        assert_eq!(presence_text(&v(Doing::Drive, None, None), &t).1, "NE 2nd St · 17:17");
+    }
+
+    #[test]
+    fn vehicles_by_name() {
+        // made-up names
+        assert_eq!(vehicle_name("'90 Comet", Some("Brava")), "'90 Brava Comet");
+        assert_eq!(vehicle_name("Comet 5", Some("Brava")), "Brava Comet 5");
+        assert_eq!(vehicle_name("Brava Comet", Some("Brava")), "Brava Comet");
+        assert_eq!(vehicle_name("Comet", None), "Comet");
+        assert_eq!(vehicle_name("'9x Comet", Some("Brava")), "Brava '9x Comet");
+        assert_eq!((article("Brava Comet"), article("Ozark Comet"), article("Übermut")), ("a", "an", "an"));
+        assert_eq!((article("'90 Brava"), article("'80 Brava"), article("'07 Brava"), article("'11 Brava"), article("'18 Brava"),
+                    article("'19 Brava")), ("a", "an", "an", "an", "an", "a"));
+        let city = here(&[(4, "Port Mira"), (5, "Old Mill")], Some("NE 2nd St"));
+        let v = |doing, vehicle: Option<&str>, here: Option<Here>| View {
+            clock: Some(C), here, doing: Some(doing), vehicle: vehicle.map(String::from), ..Default::default()
+        };
+        let d = Settings::default();
+        let line = |v: &View, s: &Settings| presence_text(v, s).0;
+        // the vehicle in the line, and the area alone after it
+        assert_eq!(line(&v(Doing::Drive, Some("'90 Brava Comet"), Some(city.clone())), &d), "Driving a '90 Brava Comet through Old Mill");
+        assert_eq!(line(&v(Doing::Ride, Some("Ozark Mule"), Some(city.clone())), &d), "Riding an Ozark Mule through Old Mill");
+        assert_eq!(line(&v(Doing::Fly, Some("Brava Kite"), Some(city.clone())), &d), "Flying a Brava Kite over Old Mill");
+        // no place (or the place off): the vehicle alone
+        assert_eq!(line(&v(Doing::Sail, Some("Brava Skiff"), None), &d), "Sailing a Brava Skiff");
+        let (st, _) = settings::parse("look = streamer");
+        assert_eq!(line(&v(Doing::Drive, Some("'90 Brava Comet"), Some(city.clone())), &st), "Driving a '90 Brava Comet");
+        // the vehicle off: as before
+        let (nv, _) = settings::parse("show_vehicle = off");
+        assert_eq!(line(&v(Doing::Drive, Some("'90 Brava Comet"), Some(city.clone())), &nv), "Driving through Old Mill, Port Mira");
+        // no activity: no vehicle either, and the city stays
+        let (na, _) = settings::parse("show_activity = off");
+        assert_eq!(line(&v(Doing::Drive, Some("'90 Brava Comet"), Some(city.clone())), &na), "Old Mill, Port Mira");
+        // the radio station in the street's place, and back to the street without it
+        let mut r = v(Doing::Drive, Some("'90 Brava Comet"), Some(city.clone()));
+        r.station = Some("Wave 99".into());
+        assert_eq!(presence_text(&r, &d).1, "NE 2nd St · 5:17 PM".replace("NE 2nd St", "♪ Wave 99"));
+        let (nr, _) = settings::parse("show_radio = off");
+        assert_eq!(presence_text(&r, &nr).1, "NE 2nd St · 5:17 PM");
+        // on foot a vehicle name (one just left) is not shown
+        assert_eq!(line(&v(Doing::Foot, Some("'90 Brava Comet"), Some(city)), &d), "Exploring Old Mill, Port Mira");
     }
 }
 

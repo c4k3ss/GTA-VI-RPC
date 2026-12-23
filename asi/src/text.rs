@@ -101,6 +101,21 @@ unsafe fn lookup(image: usize, key: u32, hint: Option<usize>) -> Option<(usize, 
     None
 }
 
+/// The code that reads the registry and its dictionaries, as build 1.0.2.1 has it (game::Site): names are looked up
+/// only where all of it matches.
+pub const SITES: [game::Site; 5] = [
+    // a dictionary by its registry slot (REGISTRY, two loads)
+    (0x04ffef0, 55, 0xf2eeb8ab902bd513),
+    // the registry's slot count (+0x44) and bitmap (+0x60)
+    (0x04fff40, 46, 0x40fbe29cf00540e4),
+    // a registry slot's address (array +0x38, stride +0x40)
+    (0x003b530, 63, 0xabd3ae4c2ef590ae),
+    // the dictionary lookup (group count +0, groups +8, control byte key & 0x7f, first group key >> 7, GROUP)
+    (0x04ffe10, 93, 0xaf1c154d6cd05c8a),
+    // the entry (key at +0x10 + slot * 16 in its group, text object 8 bytes after it), next group g + 1
+    (0x04ffe86, 78, 0xb93909778878b3fb),
+];
+
 /// Names found so far (for the session), and keys not found (looked up again after RETRY).
 #[derive(Default)]
 pub struct Names { found: HashMap<u32, String>, missed: HashMap<u32, Instant>, hint: Option<usize> }
@@ -125,6 +140,33 @@ impl Names {
             }
         }
     }
+}
+
+/// Research build only: `key`'s name, without the log line a miss writes.
+#[cfg(feature = "research")]
+pub unsafe fn find(image: usize, key: u32) -> Option<String> { lookup(image, key, None).map(|x| x.1) }
+
+/// Research build only: every loaded (registry slot, key, text) as tab-separated lines; the number written.
+#[cfg(feature = "research")]
+pub unsafe fn dump(image: usize, out: &mut impl std::io::Write) -> usize {
+    let mut n = 0;
+    for (slot, groups, count) in dictionaries(image) {
+        for g in 0..count as usize {
+            let mut b = [0u8; GROUP];
+            if !game::copy(groups + g * GROUP, &mut b) { continue; }
+            for s in (0..16).filter(|&s| b[s] < EMPTY) {
+                let e = 0x10 + s * 16;
+                let key = u32::from_le_bytes([b[e], b[e + 1], b[e + 2], b[e + 3]]);
+                let obj = u64::from_le_bytes(b[e + 8..e + 16].try_into().unwrap()) as usize;
+                if let Some(t) = (obj != 0).then(|| text_of(obj)).flatten() {
+                    let _ = writeln!(out, "{slot}\t{key:#010x}\t{t}");
+                    n += 1;
+                    if n >= 3_000_000 { return n; }
+                }
+            }
+        }
+    }
+    n
 }
 
 #[cfg(test)]

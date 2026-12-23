@@ -152,6 +152,8 @@ impl Clock {
         let (h, ampm) = match self.hour { 0 => (12, "AM"), 1..=11 => (self.hour, "AM"), 12 => (12, "PM"), h => (h - 12, "PM") };
         format!("{h}:{:02} {ampm}", self.minute)
     }
+    /// "17:05".
+    pub fn text_24h(&self) -> String { format!("{:02}:{:02}", self.hour, self.minute) }
     fn plausible(&self) -> bool {
         self.hour < 24 && self.minute < 60 && self.second < 60 && (1..=31).contains(&self.day) && self.month < 12
     }

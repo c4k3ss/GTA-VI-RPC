@@ -69,7 +69,8 @@ static LAUNCH_CHECKED: AtomicBool = AtomicBool::new(false);
 
 /// A copy installed for play: `vi_rpc.asi`, wherever its loader takes it from. The only copies that update (or roll
 /// back) themselves.
-fn installed() -> bool { is_asi(&crate::our_path()) }
+/// A research build (never released) is never updated, rolled back or counted: it stays as built.
+fn installed() -> bool { !cfg!(feature = "research") && is_asi(&crate::our_path()) }
 fn is_asi(me: &Path) -> bool { me.extension().is_some_and(|e| e.eq_ignore_ascii_case("asi")) }
 /// `<me>.<what>` next to it: `vi_rpc.asi.old`, `vi_rpc.asi.new`, ...
 fn aside(me: &Path, what: &str) -> PathBuf {
@@ -106,8 +107,9 @@ fn mode_of(v: &str) -> Option<Mode> {
 }
 /// The value of `key = value` in vi_rpc.toml: `#` comments and whitespace dropped, lowercase, one pair of quotes taken
 /// off (`"ask"`); the last line with the key wins.
-fn setting(toml: &str, key: &str) -> Option<String> {
-    toml.lines().rev().find_map(|l| {
+pub fn setting(toml: &str, key: &str) -> Option<String> {
+    // a byte-order mark (Windows PowerShell 5.1 saves UTF-8 with one) is not part of the first line's key
+    toml.trim_start_matches('\u{feff}').lines().rev().find_map(|l| {
         let l: String = l.split('#').next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
         let v = l.strip_prefix(&format!("{key}="))?;
         let unquoted = v.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
