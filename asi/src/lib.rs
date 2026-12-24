@@ -411,8 +411,9 @@ fn run() {
     let mut last_slots: Option<[u32; place::SLOT_COUNT]> = None;
     let mut place_readable: Option<bool> = None;
     let mut last_logged = String::new();
-    // vi_rpc.toml, read again when its time or size changes. Until it has been read (or found missing), the presence
-    // never shows where the player is: a streamer's file that cannot be read yet must not fall back to the default look.
+    // vi_rpc.toml, read again when its time or size changes. Until it has been read (or found missing), nothing
+    // is shown: the first presence is in the language set, and a streamer's file that cannot be read yet never falls
+    // back to the default look.
     let toml = our_dir().join("vi_rpc.toml");
     let mut cfg = settings::Settings::of(settings::Look::Streamer);
     // the file as last seen: None missing, else its time and size
@@ -459,7 +460,7 @@ fn run() {
                     Err(e) => {
                         if !toml_unreadable {
                             log(&format!("vi_rpc.toml cannot be read ({e}); trying again{}", if toml_seen.is_none() {
-                                ", and where you are stays hidden until it is read" } else { "" }));
+                                ", and nothing is shown until it is read" } else { "" }));
                             toml_unreadable = true;
                         }
                         None
@@ -537,6 +538,8 @@ fn run() {
             lead: g.filter(|g| g.lead).and_then(|_| unsafe { player::lead(image) }),
             wanted: match (g, ped) { (Some(g), Some(p)) if g.wanted => unsafe { player::wanted(image, p) }, _ => None },
         };
+        // the settings are not known yet: no presence, not even "Loading" (it would be in English)
+        if toml_seen.is_none() { std::thread::sleep(SAMPLE); continue; }
         let (details, state, key) = presence_text(&view, &cfg);
         // what is shown, logged when it changes (Discord connected or not; the clock is left out)
         if key != last_logged { log(&format!("presence: {key}")); last_logged = key.clone(); }
