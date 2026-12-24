@@ -87,6 +87,8 @@ presence shows changes within a few seconds of saving the file, even while you p
 * `show_button = true` adds a "Get the mod" button that links here. Others see it; Discord doesn't let you click your
   own.
 * `clock = 24h` shows the in-game time as 17:05 instead of 5:05 PM.
+* `language = fr` shows the presence in French ("Traverse Little Cuba en '90 Annis Elegy"); `en`, English, is the
+  default. Names of places, streets, vehicles and stations stay as the game has them.
 
 Updates:
 
