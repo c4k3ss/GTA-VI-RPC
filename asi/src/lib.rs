@@ -6,6 +6,7 @@
 #![allow(clippy::missing_safety_doc)]
 mod discord;
 mod game;
+mod lang;
 mod place;
 mod player;
 mod radio;
@@ -175,20 +176,9 @@ const WIDER: [usize; 4] = [5, 4, 3, 1];
 fn same(a: &str, b: &str) -> bool { a.to_lowercase() == b.to_lowercase() }
 fn inside(outer: &str, inner: &str) -> bool { outer.to_lowercase().contains(&inner.to_lowercase()) }
 
-/// What the player does, as the first line words it before the place.
+/// What the player does: the first line has its own words for each (lang.rs).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Doing { Foot, Drive, Ride, Cycle, Fly, Sail, Swim }
-
-impl Doing {
-    /// The verb, and the word between it (or the vehicle) and the place.
-    fn words(self) -> (&'static str, &'static str) {
-        match self {
-            Doing::Foot => ("Exploring", ""), Doing::Drive => ("Driving", "through"), Doing::Ride => ("Riding", "through"),
-            Doing::Cycle => ("Cycling", "through"), Doing::Fly => ("Flying", "over"), Doing::Sail => ("Sailing", "in"),
-            Doing::Swim => ("Swimming", "in"),
-        }
-    }
-}
 
 /// "a" or "an" before a vehicle's name, as it is said: an Annis, a Nagasaki; a '90 ("ninety"), an '80 ("eighty"), an
 /// '07 ("oh-seven"), an '11 ("eleven").
@@ -227,20 +217,20 @@ struct View {
     wanted: Option<u32>,
 }
 
-/// The first line for a place: "In <building>, <area>" on foot, else "<verb> <area>, <wider>" or "<verb> <area>" (no
-/// verb: the place alone; `city` off: no wider place; `verb` names the vehicle: the area alone, it is long enough);
-/// None when no slot has a name.
-fn place_line(here: &Here, verb: Option<&str>, on_foot: bool, city: bool) -> Option<String> {
+/// Where the player is, as the first line names it.
+enum Spot { Building { name: String, area: Option<String> }, Area(String) }
+
+/// The place for the first line: on foot the building and its area, else "<area>, <wider>" or "<area>" (`city` off: no
+/// wider place); None when no slot has a name.
+fn spot(here: &Here, on_foot: bool, city: bool) -> Option<Spot> {
     let building = BUILDING.iter().find_map(|&i| here.slots[i].as_deref()).filter(|_| on_foot);
     let area = AREA.iter().find_map(|&i| here.slots[i].as_deref().map(|n| (i, n)));
     match (building, area) {
-        (Some(b), Some((_, a))) if !same(a, b) => Some(format!("In {b}, {a}")),
-        (Some(b), _) => Some(format!("In {b}")),
+        (Some(b), a) => Some(Spot::Building { name: b.into(), area: a.map(|(_, a)| a).filter(|a| !same(a, b)).map(String::from) }),
         (None, Some((ai, a))) => {
             // the next coarser level, unless its name is already in the area's (a sub-county named after its county)
             let wider = WIDER.iter().filter(|&&i| city && i < ai).find_map(|&i| here.slots[i].as_deref().filter(|w| !inside(a, w)));
-            let place = match wider { Some(w) => format!("{a}, {w}"), None => a.to_string() };
-            Some(match verb { Some(v) => format!("{v} {place}"), None => place })
+            Some(Spot::Area(match wider { Some(w) => format!("{a}, {w}"), None => a.to_string() }))
         }
         (None, None) => None,
     }
@@ -252,29 +242,31 @@ fn cut(s: String) -> String { if s.chars().count() <= 128 { s } else { s.chars()
 /// What the presence says: (details, state, the same without the in-game time: what the log shows, and what tells
 /// whether there is anything new to send).
 fn presence_text(v: &View, s: &settings::Settings) -> (String, String, String) {
-    let Some(c) = v.clock else { return ("Loading".into(), String::new(), "Loading".into()) };
+    let t = s.language.lines();
+    let Some(c) = v.clock else { return (t.loading.into(), String::new(), t.loading.into()) };
     let doing = v.doing.unwrap_or(Doing::Foot);
-    let (word, prep) = doing.words();
-    let vehicle = v.vehicle.as_deref().filter(|_| s.vehicle && s.activity && doing != Doing::Foot && doing != Doing::Swim);
-    // "Driving through", "Exploring"; with the vehicle "Driving a '90 Annis Elegy through"
-    let verb = s.activity.then(|| match vehicle {
-        Some(n) => format!("{word} {} {n} {prep}", article(n)),
-        None => [word, prep].iter().filter(|w| !w.is_empty()).copied().collect::<Vec<_>>().join(" "),
-    });
+    let act = t.doing(doing);
+    // the vehicle's name, and the lines that have it
+    let vehicle = v.vehicle.as_deref().filter(|_| s.vehicle && s.activity).map(|n| s.language.vehicle(n)).zip(act.vehicle);
+    // with the vehicle the area alone: the line is long enough
     let city = s.city && vehicle.is_none();
-    let line = v.here.as_ref().filter(|_| s.place).and_then(|h| place_line(h, verb.as_deref(), doing == Doing::Foot, city));
-    let details = cut(match (line, verb) {
-        (Some(l), _) => l,
+    let place = v.here.as_ref().filter(|_| s.place).and_then(|h| spot(h, doing == Doing::Foot, city));
+    let details = cut(match (place, &vehicle) {
+        (Some(Spot::Building { name, area: Some(a) }), _) => lang::fill(t.building_area, &[("building", &name), ("area", &a)]),
+        (Some(Spot::Building { name, area: None }), _) => lang::fill(t.building, &[("building", &name)]),
+        (Some(Spot::Area(a)), Some((n, (both, _)))) => lang::fill(both, &[("vehicle", n), ("place", &a)]),
+        (Some(Spot::Area(a)), None) if s.activity => lang::fill(act.place, &[("place", &a)]),
+        (Some(Spot::Area(a)), None) => a,
         // no place: "Driving a '90 Annis Elegy", "Exploring Leonida"
-        (None, Some(verb)) if vehicle.is_some() => verb.strip_suffix(prep).unwrap_or(&verb).trim_end().to_string(),
-        (None, Some(verb)) => format!("{verb} Leonida"),
-        (None, None) => "Playing Story Mode".into(),
+        (None, Some((n, (_, alone)))) => lang::fill(alone, &[("vehicle", n)]),
+        (None, None) if s.activity => lang::fill(act.place, &[("place", "Leonida")]),
+        (None, None) => t.story.into(),
     });
     let lead = v.lead.filter(|_| s.character).map(|l| l.name().to_string());
     // the station the player listens to takes the street's place: one or the other keeps the line short
     let station = v.station.as_ref().filter(|_| s.radio).map(|n| format!("♪ {n}"));
     let street = station.or_else(|| v.here.as_ref().and_then(|h| h.street.clone()).filter(|_| s.street));
-    let wanted = v.wanted.filter(|&w| w > 0 && s.wanted).map(|w| format!("Wanted {}", "★".repeat(w as usize)));
+    let wanted = v.wanted.filter(|&w| w > 0 && s.wanted).map(|w| lang::fill(t.wanted, &[("stars", &"★".repeat(w as usize))]));
     let time = s.time.then(|| if s.clock_24h { c.text_24h() } else { c.text_12h() });
     let line2 = |time: Option<String>| {
         [lead.clone(), street.clone(), time, wanted.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ")
@@ -357,14 +349,14 @@ unsafe fn vehicle_now(image: usize, vehicle: usize, names: &mut text::Names) -> 
     Some(vehicle_name(&name, maker.as_deref()))
 }
 
-fn activity(details: &str, state: &str, start: Option<i64>, button: bool) -> serde_json::Value {
+fn activity(details: &str, state: &str, start: Option<i64>, button: Option<&str>) -> serde_json::Value {
     let mut a = serde_json::json!({
         "details": details,
         "assets": { "large_image": "game", "large_text": "Grand Theft Auto VI" },
     });
     if let Some(t) = start { a["timestamps"] = serde_json::json!({ "start": t }); }
     if !state.is_empty() { a["state"] = state.into(); } // Discord wants 2 to 128 characters, or no state at all
-    if button { a["buttons"] = serde_json::json!([{ "label": "Get the mod", "url": PAGE }]); }
+    if let Some(label) = button { a["buttons"] = serde_json::json!([{ "label": label, "url": PAGE }]); }
     a
 }
 
@@ -419,8 +411,9 @@ fn run() {
     let mut last_slots: Option<[u32; place::SLOT_COUNT]> = None;
     let mut place_readable: Option<bool> = None;
     let mut last_logged = String::new();
-    // vi_rpc.toml, read again when its time or size changes. Until it has been read (or found missing), the presence
-    // never shows where the player is: a streamer's file that cannot be read yet must not fall back to the default look.
+    // vi_rpc.toml, read again when its time or size changes. Until it has been read (or found missing), nothing
+    // is shown: the first presence is in the language set, and a streamer's file that cannot be read yet never falls
+    // back to the default look.
     let toml = our_dir().join("vi_rpc.toml");
     let mut cfg = settings::Settings::of(settings::Look::Streamer);
     // the file as last seen: None missing, else its time and size
@@ -467,7 +460,7 @@ fn run() {
                     Err(e) => {
                         if !toml_unreadable {
                             log(&format!("vi_rpc.toml cannot be read ({e}); trying again{}", if toml_seen.is_none() {
-                                ", and where you are stays hidden until it is read" } else { "" }));
+                                ", and nothing is shown until it is read" } else { "" }));
                             toml_unreadable = true;
                         }
                         None
@@ -545,6 +538,8 @@ fn run() {
             lead: g.filter(|g| g.lead).and_then(|_| unsafe { player::lead(image) }),
             wanted: match (g, ped) { (Some(g), Some(p)) if g.wanted => unsafe { player::wanted(image, p) }, _ => None },
         };
+        // the settings are not known yet: no presence, not even "Loading" (it would be in English)
+        if toml_seen.is_none() { std::thread::sleep(SAMPLE); continue; }
         let (details, state, key) = presence_text(&view, &cfg);
         // what is shown, logged when it changes (Discord connected or not; the clock is left out)
         if key != last_logged { log(&format!("presence: {key}")); last_logged = key.clone(); }
@@ -570,7 +565,7 @@ fn run() {
         if let Some(c) = ipc.as_mut().filter(|_| due) {
             sent_at = Some(Instant::now());
             sent_key = Some(key);
-            match c.set_activity(pid, Some(activity(&details, &state, cfg.elapsed.then_some(start), cfg.button))) {
+            match c.set_activity(pid, Some(activity(&details, &state, cfg.elapsed.then_some(start), cfg.button.then_some(cfg.language.lines().button)))) {
                 Ok(()) => { if !sent { log(&format!("presence sent to Discord: {last_logged}")); sent = true; } }
                 Err(discord::Error::Rejected(m)) => {
                     let e = format!("Discord rejected the presence: {m}");
@@ -619,11 +614,11 @@ mod tests {
         // no activity and no place
         let (s, _) = settings::parse("show_activity = off");
         assert_eq!(presence_text(&view(Some(C), None), &s).0, "Playing Story Mode");
-        let a = activity("Loading", "", Some(100), false);
+        let a = activity("Loading", "", Some(100), None);
         assert!(a.get("state").is_none() && a.get("buttons").is_none());
         assert_eq!(a["assets"]["large_image"], "game");
         assert_eq!(a["timestamps"]["start"], 100);
-        let a = activity("Exploring Leonida", "5:17 PM", None, true);
+        let a = activity("Exploring Leonida", "5:17 PM", None, Some(Settings::default().language.lines().button));
         assert!(a.get("timestamps").is_none());
         assert_eq!((a["buttons"][0]["label"].as_str(), a["buttons"][0]["url"].as_str()), (Some("Get the mod"), Some(PAGE)));
     }
@@ -700,6 +695,42 @@ mod tests {
         let (t, _) = settings::parse("clock = 24h\nshow_activity = off");
         assert_eq!(presence_text(&v(Doing::Drive, None, None), &t).0, "Old Mill, Port Mira");
         assert_eq!(presence_text(&v(Doing::Drive, None, None), &t).1, "NE 2nd St · 17:17");
+    }
+
+    #[test]
+    fn in_french() {
+        let (fr, bad) = settings::parse("language = fr");
+        assert!(bad.is_empty());
+        let city = here(&[(4, "Port Mira"), (5, "Old Mill")], Some("NE 2nd St"));
+        let v = |doing, vehicle: Option<&str>, here: Option<&Here>| View {
+            clock: Some(C), here: here.cloned(), doing: Some(doing), vehicle: vehicle.map(String::from), ..Default::default()
+        };
+        let line = |v: &View| presence_text(v, &fr).0;
+        for (doing, place, both, alone) in [
+            (Doing::Drive, "Traverse Old Mill, Port Mira en voiture", "Traverse Old Mill en '90 Brava Comet", "Roule en '90 Brava Comet"),
+            (Doing::Ride, "Traverse Old Mill, Port Mira à moto", "Traverse Old Mill en '90 Brava Comet", "Roule en '90 Brava Comet"),
+            (Doing::Cycle, "Traverse Old Mill, Port Mira à vélo", "Traverse Old Mill en '90 Brava Comet", "Roule en '90 Brava Comet"),
+            (Doing::Fly, "Survole Old Mill, Port Mira", "Survole Old Mill en '90 Brava Comet", "Vole en '90 Brava Comet"),
+            (Doing::Sail, "Navigue à Old Mill, Port Mira", "Navigue à Old Mill en '90 Brava Comet", "Navigue en '90 Brava Comet"),
+        ] {
+            assert_eq!(line(&v(doing, None, Some(&city))), place);
+            assert_eq!(line(&v(doing, Some("'90 Brava Comet"), Some(&city))), both);
+            assert_eq!(line(&v(doing, Some("'90 Brava Comet"), None)), alone);
+        }
+        assert_eq!(line(&v(Doing::Foot, None, Some(&city))), "Explore Old Mill, Port Mira");
+        assert_eq!(line(&v(Doing::Swim, None, Some(&city))), "Nage à Old Mill, Port Mira");
+        assert_eq!(line(&v(Doing::Foot, None, None)), "Explore Leonida");
+        let shop = here(&[(5, "Old Mill"), (11, "Dot Gallery")], None);
+        assert_eq!(line(&v(Doing::Foot, None, Some(&shop))), "Dans Dot Gallery, Old Mill");
+        assert_eq!(line(&v(Doing::Foot, None, Some(&here(&[(11, "Dot Gallery")], None)))), "Dans Dot Gallery");
+        assert_eq!(line(&view(None, None)), "Chargement");
+        // the second line; the clock goes by its own setting, not by the language
+        let mut w = v(Doing::Drive, None, Some(&city));
+        w.wanted = Some(2);
+        assert_eq!(presence_text(&w, &fr).1, "NE 2nd St · 5:17 PM · Indice de recherche ★★");
+        let (fr24, _) = settings::parse("language = fr\nclock = 24h\nshow_activity = off");
+        assert_eq!(presence_text(&w, &fr24).1, "NE 2nd St · 17:17 · Indice de recherche ★★");
+        assert_eq!(presence_text(&view(Some(C), None), &fr24).0, "Joue au mode Histoire");
     }
 
     #[test]

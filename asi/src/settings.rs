@@ -1,5 +1,6 @@
 //! What the presence shows, from vi_rpc.toml next to the DLL: a look (`look = default | minimal | streamer`), then one
-//! `show_<part> = true | false` line per part over it, and `clock = 12h | 24h`. Read again whenever the file changes.
+//! `show_<part> = true | false` line per part over it, `clock = 12h | 24h` and `language = en | fr` (lang.rs). Read again whenever the file changes.
+use crate::lang::Language;
 use crate::update::setting;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,6 +30,8 @@ pub struct Settings {
     pub elapsed: bool,
     /// a "Get the mod" button that links to the project
     pub button: bool,
+    /// of the presence's own words; the log stays English
+    pub language: Language,
 }
 
 impl Settings {
@@ -36,6 +39,7 @@ impl Settings {
         let all = Settings {
             look, place: true, city: true, street: true, time: true, clock_24h: false, character: true, wanted: true,
             activity: true, vehicle: true, radio: true, elapsed: true, button: false,
+            language: Language::En,
         };
         match look {
             Look::Default => all,
@@ -56,7 +60,7 @@ impl Settings {
             (self.elapsed, "elapsed"), (self.button, "button"),
         ].into_iter().filter(|p| p.0).map(|p| p.1).collect();
         let parts = if parts.is_empty() { "nothing".to_string() } else { parts.join(", ") };
-        format!("look {look}: {parts}; clock {}", if self.clock_24h { "24h" } else { "12h" })
+        format!("look {look}: {parts}; clock {}; language {}", if self.clock_24h { "24h" } else { "12h" }, self.language.code())
     }
 }
 
@@ -92,6 +96,9 @@ pub fn parse(toml: &str) -> (Settings, Vec<String>) {
     if let Some(v) = setting(toml, "clock") {
         match v.as_str() { "12h" | "12" => s.clock_24h = false, "24h" | "24" => s.clock_24h = true, _ => bad.push(format!("clock = {v}")) }
     }
+    if let Some(v) = setting(toml, "language") {
+        match Language::from_code(&v) { Some(l) => s.language = l, None => bad.push(format!("language = {v}")) }
+    }
     (s, bad)
 }
 
@@ -114,6 +121,16 @@ mod tests {
         assert!(!s.time);
     }
     #[test]
+    fn languages() {
+        assert_eq!(Settings::default().language, Language::En);
+        let (s, bad) = parse("language = \"FR\"\nlook = streamer\n");
+        assert_eq!((s.language, s.look, bad.len()), (Language::Fr, Look::Streamer, 0));
+        // the clock is a setting of its own
+        assert!(!s.clock_24h);
+        let (s, bad) = parse("language = xx");
+        assert_eq!((s.language, bad), (Language::En, vec!["language = xx".to_string()]));
+    }
+    #[test]
     fn values_it_does_not_take() {
         let (s, bad) = parse("look = loud\nshow_street = maybe\nclock = 25h\nauto_update = off\n");
         assert_eq!(s, Settings::default());
@@ -121,10 +138,10 @@ mod tests {
     }
     #[test]
     fn summary_for_the_log() {
-        assert_eq!(Settings::default().summary(), "look default: place, city, street, time, character, wanted, activity, vehicle, radio, elapsed; clock 12h");
+        assert_eq!(Settings::default().summary(), "look default: place, city, street, time, character, wanted, activity, vehicle, radio, elapsed; clock 12h; language en");
         let (s, _) = parse("look = streamer\nshow_time = off\nshow_character = off\nshow_wanted = off\nshow_activity = off\nshow_vehicle = off\nshow_radio = off\nshow_elapsed = off\n");
         // a byte-order mark before the first line does not hide it
         assert_eq!(parse("\u{feff}look = streamer\n").0, Settings::of(Look::Streamer));
-        assert_eq!(s.summary(), "look streamer: nothing; clock 12h");
+        assert_eq!(s.summary(), "look streamer: nothing; clock 12h; language en");
     }
 }
