@@ -30,6 +30,8 @@ const APP_ID: &str = "1575527746090565632";
 /// How often the game is read. Discord takes at most 5 updates in 20 s: something new goes out at once, but no sooner
 /// than MIN_GAP after the last update, and the same presence goes out again every TICK.
 const SAMPLE: Duration = Duration::from_secs(2);
+/// How long an existing vi_rpc.toml that cannot be read holds the first presence back.
+const UNREADABLE_WAIT: Duration = Duration::from_secs(10);
 const MIN_GAP: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_secs(15);
 /// The clock counts as stopped once it has not moved for this long (it may move in steps longer than SAMPLE).
@@ -421,6 +423,8 @@ fn run() {
     let mut toml_seen: Option<Stamp> = None;
     let mut toml_last: Option<Stamp> = None;
     let mut toml_unreadable = false;
+    // since when the file is there but cannot be read: after UNREADABLE_WAIT the streamer look is shown meanwhile
+    let mut unreadable_since: Option<Instant> = None;
 
     let pid = std::process::id();
     let mut ipc: Option<discord::Client> = None;
@@ -444,6 +448,14 @@ fn run() {
             }
         };
         let stamp = look(&toml);
+        if stamp.is_none() && toml_seen.is_none() {
+            // its details cannot be looked at either: counts as unreadable for the start-up wait
+            if !toml_unreadable {
+                log("vi_rpc.toml cannot be looked at; trying again; nothing is shown for 10 s, then the streamer look until it is read");
+                toml_unreadable = true;
+            }
+            unreadable_since.get_or_insert_with(Instant::now);
+        }
         // a change counts once the file has stayed the same for one SAMPLE: a file being saved (empty for a moment, or
         // gone while an editor replaces it) is never taken half-written, which could show a streamer's place
         let settled = stamp.is_some() && toml_last == stamp;
@@ -452,7 +464,7 @@ fn run() {
             // a file that cannot be read now is read again next time
             let text = match stamp {
                 None => Some(String::new()),
-                Some(_) => match std::fs::read_to_string(&toml) {
+                Some(_) => match std::fs::read(&toml).map(|b| settings::decode(&b)) {
                     // the file as read must still be the one that stayed the same: one saved (or emptied) between the
                     // look and the read waits for the next settled look
                     Ok(t) if look(&toml) == Some(stamp) => Some(t),
@@ -460,17 +472,22 @@ fn run() {
                     Err(e) => {
                         if !toml_unreadable {
                             log(&format!("vi_rpc.toml cannot be read ({e}); trying again{}", if toml_seen.is_none() {
-                                ", and nothing is shown until it is read" } else { "" }));
+                                "; nothing is shown for 10 s, then the streamer look until it is read" } else { "" }));
                             toml_unreadable = true;
                         }
+                        unreadable_since.get_or_insert_with(Instant::now);
                         None
                     }
                 },
             };
             if let Some(text) = text {
                 toml_unreadable = false;
+                unreadable_since = None;
                 let (s, bad) = settings::parse(&text);
                 for b in &bad { log(&format!("vi_rpc.toml: \"{b}\" is not a value it takes; the look's own is used")); }
+                if settings::damaged(&text) {
+                    log("vi_rpc.toml has a setting line with characters that cannot be read (save it as UTF-8); place, city and street are not shown");
+                }
                 if toml_seen.is_none() || s != cfg { log(&format!("presence settings: {}", s.summary())); sent_key = None; }
                 cfg = s;
                 toml_seen = Some(stamp);
@@ -538,8 +555,12 @@ fn run() {
             lead: g.filter(|g| g.lead).and_then(|_| unsafe { player::lead(image) }),
             wanted: match (g, ped) { (Some(g), Some(p)) if g.wanted => unsafe { player::wanted(image, p) }, _ => None },
         };
-        // the settings are not known yet: no presence, not even "Loading" (it would be in English)
-        if toml_seen.is_none() { std::thread::sleep(SAMPLE); continue; }
+        // the settings are not known yet: no presence, not even "Loading" (it would be in English). A file that stays
+        // unreadable (locked, no access) does not keep the presence off for good: the streamer look shows meanwhile.
+        if toml_seen.is_none() && !unreadable_since.is_some_and(|t| t.elapsed() >= UNREADABLE_WAIT) {
+            std::thread::sleep(SAMPLE);
+            continue;
+        }
         let (details, state, key) = presence_text(&view, &cfg);
         // what is shown, logged when it changes (Discord connected or not; the clock is left out)
         if key != last_logged { log(&format!("presence: {key}")); last_logged = key.clone(); }

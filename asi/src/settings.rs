@@ -70,6 +70,30 @@ fn yes_no(v: &str) -> Option<bool> {
     match v { "true" | "on" | "yes" => Some(true), "false" | "off" | "no" => Some(false), _ => None }
 }
 
+/// vi_rpc.toml's bytes as text: UTF-16 when it starts with a UTF-16 byte-order mark (Notepad's "Unicode"), else UTF-8
+/// with anything that isn't (an ANSI accent in a comment) replaced, so such a file still gives its settings.
+pub fn decode(bytes: &[u8]) -> String {
+    let utf16 = |be: bool| {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2)
+            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }).collect();
+        let mut text = String::from_utf16_lossy(&units);
+        // an odd byte left over (a cut-off file) is damage too, so that damaged() sees it
+        if bytes.len() % 2 == 1 { text.push('\u{fffd}'); }
+        text
+    };
+    match bytes {
+        [0xff, 0xfe, ..] => utf16(false),
+        [0xfe, 0xff, ..] => utf16(true),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// Whether a setting line (the part before any `#`) has a character `decode` could not read: it may have hidden a
+/// key or changed a value, so such a file never shows where the player is.
+pub fn damaged(toml: &str) -> bool {
+    toml.lines().any(|l| l.split('#').next().unwrap_or("").contains('\u{fffd}'))
+}
+
 /// The settings in `toml`, and the lines with a value they do not take ("show_street = maybe"): those keep the look's.
 pub fn parse(toml: &str) -> (Settings, Vec<String>) {
     let mut bad = Vec::new();
@@ -99,6 +123,7 @@ pub fn parse(toml: &str) -> (Settings, Vec<String>) {
     if let Some(v) = setting(toml, "language") {
         match Language::from_code(&v) { Some(l) => s.language = l, None => bad.push(format!("language = {v}")) }
     }
+    if damaged(toml) { s.place = false; s.city = false; s.street = false; }
     (s, bad)
 }
 
@@ -143,5 +168,24 @@ mod tests {
         // a byte-order mark before the first line does not hide it
         assert_eq!(parse("\u{feff}look = streamer\n").0, Settings::of(Look::Streamer));
         assert_eq!(s.summary(), "look streamer: nothing; clock 12h; language en");
+    }
+    #[test]
+    fn files_that_are_not_utf8() {
+        let text = "look = streamer\nlanguage = fr\n";
+        let le: Vec<u8> = [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(|u| u.to_le_bytes())).collect();
+        let be: Vec<u8> = [0xfe, 0xff].into_iter().chain(text.encode_utf16().flat_map(|u| u.to_be_bytes())).collect();
+        for bytes in [le, be] {
+            let (s, bad) = parse(&decode(&bytes));
+            assert_eq!((s.look, s.language, bad.len()), (Look::Streamer, Language::Fr, 0));
+        }
+        // an ANSI "é" (0xe9) in a comment changes nothing
+        let (s, bad) = parse(&decode(b"# caf\xe9\nlook = minimal # caf\xe9\n"));
+        assert_eq!((s.look, s.place, bad.len()), (Look::Minimal, true, 0));
+        // but on a setting line (an ANSI no-break space after "streamer", a damaged key) the place is never shown
+        let cut: Vec<u8> = [0xff, 0xfe].into_iter().chain("look = streamer".encode_utf16().flat_map(|u| u.to_le_bytes())).take(31).collect();
+        for bytes in [&b"look = streamer\xa0\n"[..], b"look = default\nsh\xe9w_place = off\n", b"show_place = off\xa0\n", &cut] {
+            let s = parse(&decode(bytes)).0;
+            assert_eq!((s.place, s.city, s.street), (false, false, false), "{bytes:?}");
+        }
     }
 }
