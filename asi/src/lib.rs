@@ -41,15 +41,38 @@ const PAGE: &str = "https://github.com/c4k3ss/GTA-VI-RPC";
 
 static mut OUR_MODULE: HMODULE = std::ptr::null_mut();
 static STARTED: AtomicBool = AtomicBool::new(false);
+// The updater and the presence thread share this switch. Stay quiet until startup reads it.
+static LOGGING_ENABLED: AtomicBool = AtomicBool::new(false);
 static LINES: AtomicUsize = AtomicUsize::new(0);
+/// Held for each line and while logging is switched (set_logging): no thread writes after the line that says it is off.
+static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Set when the presence thread ends (a bug of ours that panicked, or a start that stopped): update.rs does not confirm
 /// a new version then.
 static PRESENCE_DOWN: AtomicBool = AtomicBool::new(false);
 const MAX_LINES: usize = 5000;
 
 /// Log file next to the DLL: vi_rpc.log (append; each line cut to 500 characters, at most MAX_LINES lines a session).
-/// Over 1 MiB at start-up, it becomes vi_rpc.old.log and a new one begins (rotate_log).
+/// Nothing is written with `logging = off` (vi_rpc.toml). Over 1 MiB at the first write of a session, even one that
+/// begins mid-session, it becomes vi_rpc.old.log and a new one begins (rotate_log).
 pub fn log(msg: &str) {
+    let _held = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !LOGGING_ENABLED.load(Ordering::Relaxed) { return; }
+    write_line(msg);
+}
+
+/// vi_rpc.toml's `logging` (read again): a last line before it goes quiet, so that a log which stops says why, and a
+/// first one when it comes back.
+fn set_logging(enabled: bool) {
+    let _held = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let was = LOGGING_ENABLED.swap(enabled, Ordering::Relaxed);
+    if was && !enabled { write_line("logging off (vi_rpc.toml)"); }
+    if enabled && !was { write_line("logging on (vi_rpc.toml)"); }
+}
+
+/// One line into vi_rpc.log, under LOG_LOCK.
+fn write_line(msg: &str) {
+    static ROTATE: std::sync::Once = std::sync::Once::new();
+    ROTATE.call_once(rotate_log);
     let n = LINES.fetch_add(1, Ordering::Relaxed);
     if n > MAX_LINES { return; }
     let msg = if n == MAX_LINES { "log full for this session: nothing more is written until the game restarts" } else { msg };
@@ -363,7 +386,8 @@ fn activity(details: &str, state: &str, start: Option<i64>, button: Option<&str>
 }
 
 fn run() {
-    rotate_log();
+    let toml = our_dir().join("vi_rpc.toml");
+    LOGGING_ENABLED.store(settings::logging_at_start(&toml), Ordering::Relaxed);
     log(&format!("vi_rpc {} loaded from {}", env!("CARGO_PKG_VERSION"), log_path(&our_dir())));
     // one active copy per game process (a second one, e.g. in two loaders' folders, stays idle)
     let name: Vec<u16> = format!("Local\\vi_rpc_{}", std::process::id()).encode_utf16().chain(Some(0)).collect();
@@ -416,7 +440,6 @@ fn run() {
     // vi_rpc.toml, read again when its time or size changes. Until it has been read (or found missing), nothing
     // is shown: the first presence is in the language set, and a streamer's file that cannot be read yet never falls
     // back to the default look.
-    let toml = our_dir().join("vi_rpc.toml");
     let mut cfg = settings::Settings::of(settings::Look::Streamer);
     // the file as last seen: None missing, else its time and size
     type Stamp = Option<(Option<std::time::SystemTime>, u64)>;
@@ -483,6 +506,10 @@ fn run() {
             if let Some(text) = text {
                 toml_unreadable = false;
                 unreadable_since = None;
+                // Apply this before reporting other settings. A logging change alone leaves sent_key intact.
+                let (enabled, bad_logging) = settings::logging(&text);
+                set_logging(enabled);
+                if let Some(b) = bad_logging { log(&format!("vi_rpc.toml: \"{b}\" is not a value it takes; logging stays on")); }
                 let (s, bad) = settings::parse(&text);
                 for b in &bad { log(&format!("vi_rpc.toml: \"{b}\" is not a value it takes; the look's own is used")); }
                 if settings::damaged(&text) {

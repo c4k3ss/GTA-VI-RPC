@@ -70,6 +70,22 @@ fn yes_no(v: &str) -> Option<bool> {
     match v { "true" | "on" | "yes" => Some(true), "false" | "off" | "no" => Some(false), _ => None }
 }
 
+/// Logging is independent of the presence look. An omitted key enables it. A value it does not take keeps it on, and
+/// comes back as the line to report ("logging = onn"), as parse() reports the others.
+pub fn logging(toml: &str) -> (bool, Option<String>) {
+    match setting(toml, "logging") {
+        None => (true, None),
+        Some(v) => match yes_no(&v) { Some(b) => (b, None), None => (true, Some(format!("logging = {v}"))) },
+    }
+}
+
+/// The first log entry precedes the regular settings loop. A file that is there but cannot be read (locked, no access)
+/// logs until the loop reads it: the log says why the settings are not used, and a `logging = off` read then still
+/// turns it off.
+pub fn logging_at_start(path: &std::path::Path) -> bool {
+    std::fs::read(path).map_or(true, |bytes| logging(&decode(&bytes)).0)
+}
+
 /// vi_rpc.toml's bytes as text: UTF-16 when it starts with a UTF-16 byte-order mark (Notepad's "Unicode"), else UTF-8
 /// with anything that isn't (an ANSI accent in a comment) replaced, so such a file still gives its settings.
 pub fn decode(bytes: &[u8]) -> String {
@@ -130,6 +146,38 @@ pub fn parse(toml: &str) -> (Settings, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn logging_is_independent_of_presence() {
+        assert_eq!(logging(""), (true, None));
+        assert_eq!(logging("look = streamer\n# logging = off"), (true, None));
+        assert_eq!(logging("logging = off\nLOGGING = \"On\" # last line wins"), (true, None));
+        assert_eq!(logging("\u{feff}LOGGING = off\r\n"), (false, None));
+        assert_eq!(logging("logging = maybe"), (true, Some("logging = maybe".to_string())));
+        for (on, off) in [("on", "off"), ("true", "false"), ("yes", "no")] {
+            assert_eq!(logging(&format!("logging = {on}")), (true, None));
+            assert_eq!(logging(&format!("logging = {off}")), (false, None));
+        }
+        assert_eq!(parse("look = minimal\nlogging = off"), parse("look = minimal\nlogging = on"));
+    }
+
+    #[test]
+    fn startup_logging_reads_the_same_windows_settings() {
+        let dir = std::env::temp_dir().join(format!("vi_rpc_log_test_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("vi_rpc.toml");
+        assert!(logging_at_start(&path));
+        assert!(logging_at_start(&dir)); // an existing path that cannot be read as a file: logged until it can be
+        let utf16: Vec<u8> = "\u{feff}logging = off\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&path, utf16).unwrap();
+        assert!(!logging_at_start(&path));
+        std::fs::write(&path, "logging = true").unwrap();
+        assert!(logging_at_start(&path));
+        std::fs::write(&path, "logging = onn").unwrap();
+        assert!(logging_at_start(&path));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn looks_and_switches() {
         assert_eq!(parse(""), (Settings::default(), vec![]));

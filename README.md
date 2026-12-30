@@ -89,6 +89,10 @@ presence shows changes within a few seconds of saving the file, even while you p
 * `clock = 24h` shows the in-game time as 17:05 instead of 5:05 PM.
 * `language = fr` shows the presence in French ("Traverse Little Cuba en '90 Annis Elegy"); `en`, English, is the
   default. Names of places, streets, vehicles and stations stay as the game has them.
+* `logging = off` stops writing `vi_rpc.log` and leaves both log files as they are. Use `logging = on` (the
+  default) to resume. It applies within a few seconds of a save; turned off while you play, the log's last line says
+  so. You can also use `true` or `false`. A value it doesn't take keeps logging on, and the log says so. Logging also
+  stays on while `vi_rpc.toml` can't be read, so the log can say why. Discord updates continue either way.
 
 Updates:
 
@@ -106,7 +110,7 @@ skipped.
 **Uninstall:** delete `vi_rpc.asi` and the `vi_rpc*` files it wrote next to it.
 
 **Something wrong?** [Open an issue](../../issues) and attach `vi_rpc.log` (next to `vi_rpc.asi`); it says what the
-mod did.
+mod did. If you set `logging = off`, turn it back on and reproduce the problem first.
 
 ## What It Touches
 
@@ -121,8 +125,9 @@ mod did.
   `vi_rpc.asi` from GitHub. Nothing else is fetched, and nothing is sent but a plain HTTPS request. Turned off with
   `auto_update = off`.
 * **A message box**, only with `auto_update = ask` (or `auto_update_rc = ask`) and only when an update is out.
-* **Files next to the DLL:** `vi_rpc.toml` (your settings, only read), `vi_rpc.log` (what it did; `vi_rpc.old.log` once it passes 1 MiB), and after an update
-  `vi_rpc.asi.old` and `vi_rpc_update.txt` for a while.
+* **Files next to the DLL:** `vi_rpc.toml` (your settings, only read), `vi_rpc.log` (what it did, unless
+  `logging = off`; `vi_rpc.old.log` once it passes 1 MiB), and after an update `vi_rpc.asi.old` and
+  `vi_rpc_update.txt` for a while.
 
 ## How It Works
 
