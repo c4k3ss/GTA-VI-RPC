@@ -264,29 +264,43 @@ fn spot(here: &Here, on_foot: bool, city: bool) -> Option<Spot> {
 /// Discord takes at most 128 characters a line.
 fn cut(s: String) -> String { if s.chars().count() <= 128 { s } else { s.chars().take(127).chain(Some('…')).collect() } }
 
-/// What the presence says: (details, state, the same without the in-game time: what the log shows, and what tells
-/// whether there is anything new to send).
-fn presence_text(v: &View, s: &settings::Settings) -> (String, String, String) {
+/// The big image's text when it names no place.
+const GAME: &str = "Grand Theft Auto VI";
+
+/// What the presence says: (details, state, the big image's text, and the same without the in-game time: what the log
+/// shows, and what tells whether there is anything new to send). Short lines, the most telling part first: Discord cuts
+/// a line at its card's width (about 25 to 30 characters in a profile's popup), so a cut loses the least. The first line
+/// says what the player does and where (the area, or on foot the building); the second has the vehicle, the street or
+/// station, the time, the wanted stars and Jason or Lucia; the area with its city shows on hovering the big image.
+fn presence_text(v: &View, s: &settings::Settings) -> (String, String, String, String) {
     let t = s.language.lines();
-    let Some(c) = v.clock else { return (t.loading.into(), String::new(), t.loading.into()) };
+    let Some(c) = v.clock else { return (t.loading.into(), String::new(), GAME.into(), t.loading.into()) };
     let doing = v.doing.unwrap_or(Doing::Foot);
     let act = t.doing(doing);
-    // the vehicle's name, and the lines that have it
-    let vehicle = v.vehicle.as_deref().filter(|_| s.vehicle && s.activity).map(|n| s.language.vehicle(n)).zip(act.vehicle);
-    // with the vehicle the area alone: the line is long enough
-    let city = s.city && vehicle.is_none();
-    let place = v.here.as_ref().filter(|_| s.place).and_then(|h| spot(h, doing == Doing::Foot, city));
-    let details = cut(match (place, &vehicle) {
-        (Some(Spot::Building { name, area: Some(a) }), _) => lang::fill(t.building_area, &[("building", &name), ("area", &a)]),
-        (Some(Spot::Building { name, area: None }), _) => lang::fill(t.building, &[("building", &name)]),
-        (Some(Spot::Area(a)), Some((n, (both, _)))) => lang::fill(both, &[("vehicle", n), ("place", &a)]),
-        (Some(Spot::Area(a)), None) if s.activity => lang::fill(act.place, &[("place", &a)]),
-        (Some(Spot::Area(a)), None) => a,
-        // no place: "Driving a '90 Annis Elegy", "Exploring Leonida"
-        (None, Some((n, (_, alone)))) => lang::fill(alone, &[("vehicle", n)]),
-        (None, None) if s.activity => lang::fill(act.place, &[("place", "Leonida")]),
-        (None, None) => t.story.into(),
+    // the vehicle's name: in a vehicle only, not one just left, and with what the player does
+    let vehicle = v.vehicle.as_deref().filter(|_| s.vehicle && s.activity).zip(act.vehicle);
+    let place = v.here.as_ref().filter(|_| s.place).and_then(|h| spot(h, doing == Doing::Foot, false));
+    // the vehicle opens the second line, or without a place goes into the first: "Driving a '90 Annis Elegy"
+    let mut vehicle_second = vehicle.map(|(n, _)| n.to_string());
+    let details = cut(match place {
+        Some(Spot::Building { name, area: Some(a) }) => lang::fill(t.building_area, &[("building", &name), ("area", &a)]),
+        Some(Spot::Building { name, area: None }) => lang::fill(t.building, &[("building", &name)]),
+        Some(Spot::Area(a)) if s.activity => lang::fill(act.place, &[("place", &a)]),
+        Some(Spot::Area(a)) => a,
+        None => match vehicle {
+            Some((n, alone)) => {
+                vehicle_second = None;
+                lang::fill(alone, &[("vehicle", &s.language.vehicle(n))])
+            }
+            None if s.activity => lang::fill(act.place, &[("place", "Leonida")]),
+            None => t.story.into(),
+        },
     });
+    // the area with its city or county; the game's name when that says no more than the first line
+    let large = v.here.as_ref().filter(|_| s.place && s.city).and_then(|h| {
+        let area = |city| match spot(h, false, city) { Some(Spot::Area(a)) => Some(a), _ => None };
+        area(true).filter(|full| area(false).as_ref() != Some(full))
+    }).map(cut).unwrap_or_else(|| GAME.into());
     let lead = v.lead.filter(|_| s.character).map(|l| l.name().to_string());
     // the station the player listens to takes the street's place: one or the other keeps the line short
     let station = v.station.as_ref().filter(|_| s.radio).map(|n| format!("♪ {n}"));
@@ -294,10 +308,11 @@ fn presence_text(v: &View, s: &settings::Settings) -> (String, String, String) {
     let wanted = v.wanted.filter(|&w| w > 0 && s.wanted).map(|w| lang::fill(t.wanted, &[("stars", &"★".repeat(w as usize))]));
     let time = s.time.then(|| if s.clock_24h { c.text_24h() } else { c.text_12h() });
     let line2 = |time: Option<String>| {
-        [lead.clone(), street.clone(), time, wanted.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+        [vehicle_second.clone(), street.clone(), time, wanted.clone(), lead.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ")
     };
-    let key = match line2(None) { k if k.is_empty() => format!("{details} | -"), k => format!("{details} | {k}") };
-    (details, cut(line2(time)), key)
+    let mut key = match line2(None) { k if k.is_empty() => format!("{details} | -"), k => format!("{details} | {k}") };
+    if large != GAME { key = format!("{key} | {large}"); }
+    (details, cut(line2(time)), large, key)
 }
 
 /// The names at the player's place now; None when the place cannot be read.
@@ -374,10 +389,10 @@ unsafe fn vehicle_now(image: usize, vehicle: usize, names: &mut text::Names) -> 
     Some(vehicle_name(&name, maker.as_deref()))
 }
 
-fn activity(details: &str, state: &str, start: Option<i64>, button: Option<&str>) -> serde_json::Value {
+fn activity(details: &str, state: &str, large: &str, start: Option<i64>, button: Option<&str>) -> serde_json::Value {
     let mut a = serde_json::json!({
         "details": details,
-        "assets": { "large_image": "game", "large_text": "Grand Theft Auto VI" },
+        "assets": { "large_image": "game", "large_text": large },
     });
     if let Some(t) = start { a["timestamps"] = serde_json::json!({ "start": t }); }
     if !state.is_empty() { a["state"] = state.into(); } // Discord wants 2 to 128 characters, or no state at all
@@ -588,7 +603,7 @@ fn run() {
             std::thread::sleep(SAMPLE);
             continue;
         }
-        let (details, state, key) = presence_text(&view, &cfg);
+        let (details, state, large, key) = presence_text(&view, &cfg);
         // what is shown, logged when it changes (Discord connected or not; the clock is left out)
         if key != last_logged { log(&format!("presence: {key}")); last_logged = key.clone(); }
         if ipc.is_none() && Instant::now() >= next_try {
@@ -613,7 +628,7 @@ fn run() {
         if let Some(c) = ipc.as_mut().filter(|_| due) {
             sent_at = Some(Instant::now());
             sent_key = Some(key);
-            match c.set_activity(pid, Some(activity(&details, &state, cfg.elapsed.then_some(start), cfg.button.then_some(cfg.language.lines().button)))) {
+            match c.set_activity(pid, Some(activity(&details, &state, &large, cfg.elapsed.then_some(start), cfg.button.then_some(cfg.language.lines().button)))) {
                 Ok(()) => { if !sent { log(&format!("presence sent to Discord: {last_logged}")); sent = true; } }
                 Err(discord::Error::Rejected(m)) => {
                     let e = format!("Discord rejected the presence: {m}");
@@ -655,19 +670,21 @@ mod tests {
     #[test]
     fn presence_lines() {
         let d = Settings::default();
-        assert_eq!(presence_text(&view(Some(C), None), &d), ("Exploring Leonida".into(), "5:17 PM".into(), "Exploring Leonida | -".into()));
-        assert_eq!(presence_text(&view(None, None), &d), ("Loading".into(), String::new(), "Loading".into()));
+        assert_eq!(presence_text(&view(Some(C), None), &d),
+                   ("Exploring Leonida".into(), "5:17 PM".into(), GAME.into(), "Exploring Leonida | -".into()));
+        assert_eq!(presence_text(&view(None, None), &d), ("Loading".into(), String::new(), GAME.into(), "Loading".into()));
         // a place with no names at all reads like no place
         assert_eq!(presence_text(&view(Some(C), Some(Here::default())), &d).0, "Exploring Leonida");
         // no activity and no place
         let (s, _) = settings::parse("show_activity = off");
         assert_eq!(presence_text(&view(Some(C), None), &s).0, "Playing Story Mode");
-        let a = activity("Loading", "", Some(100), None);
+        let a = activity("Loading", "", GAME, Some(100), None);
         assert!(a.get("state").is_none() && a.get("buttons").is_none());
-        assert_eq!(a["assets"]["large_image"], "game");
+        assert_eq!((&a["assets"]["large_image"], &a["assets"]["large_text"]), (&serde_json::json!("game"), &serde_json::json!(GAME)));
         assert_eq!(a["timestamps"]["start"], 100);
-        let a = activity("Exploring Leonida", "5:17 PM", None, Some(Settings::default().language.lines().button));
+        let a = activity("Exploring Old Mill", "5:17 PM", "Old Mill, Port Mira", None, Some(Settings::default().language.lines().button));
         assert!(a.get("timestamps").is_none());
+        assert_eq!(a["assets"]["large_text"], "Old Mill, Port Mira");
         assert_eq!((a["buttons"][0]["label"].as_str(), a["buttons"][0]["url"].as_str()), (Some("Get the mod"), Some(PAGE)));
     }
 
@@ -679,33 +696,33 @@ mod tests {
     }
     #[test]
     fn place_layout() {
-        let show = |h: &Here| { let (d, s, _) = presence_text(&view(Some(C), Some(h.clone())), &Settings::default()); (d, s) };
-        // a neighbourhood in a city, on a street
+        let show = |h: &Here| { let (d, s, l, _) = presence_text(&view(Some(C), Some(h.clone())), &Settings::default()); (d, s, l) };
+        // a neighbourhood in a city, on a street: the area on the first line, with its city on hovering the big image
         let city = here(&[(0, "Statia"), (1, "Bay County"), (4, "Port Mira"), (5, "Old Mill")], Some("NE 2nd St"));
-        assert_eq!(show(&city), ("Exploring Old Mill, Port Mira".into(), "NE 2nd St · 5:17 PM".into()));
+        assert_eq!(show(&city), ("Exploring Old Mill".into(), "NE 2nd St · 5:17 PM".into(), "Old Mill, Port Mira".into()));
         // inside a business: indoors there is no street
         let mut shop = here(&[(0, "Statia"), (4, "Port Mira"), (5, "Old Mill"), (11, "Dot Gallery")], None);
-        assert_eq!(show(&shop), ("In Dot Gallery, Old Mill".into(), "5:17 PM".into()));
+        assert_eq!(show(&shop), ("In Dot Gallery, Old Mill".into(), "5:17 PM".into(), "Old Mill, Port Mira".into()));
         // a business beats a room (slot 9) for the line
         shop.slots[9] = Some("Back Room".into());
         assert_eq!(show(&shop).0, "In Dot Gallery, Old Mill");
         shop.slots[11] = None;
         assert_eq!(show(&shop).0, "In Back Room, Old Mill");
-        // countryside: a sub-county named after its county reads once
+        // countryside: a sub-county named after its county reads once, so the big image keeps the game's name
         let country = here(&[(0, "Statia"), (1, "Reed County"), (3, "North Reed County")], None);
-        assert_eq!(show(&country).0, "Exploring North Reed County");
+        assert_eq!((show(&country).0, show(&country).2), ("Exploring North Reed County".into(), GAME.into()));
         // ...but another county name is kept
         let other = here(&[(0, "Statia"), (1, "Reed County"), (3, "Lowlands")], None);
-        assert_eq!(show(&other).0, "Exploring Lowlands, Reed County");
+        assert_eq!((show(&other).0, show(&other).2), ("Exploring Lowlands".into(), "Lowlands, Reed County".into()));
         // only the state
-        assert_eq!(show(&here(&[(0, "Statia")], None)).0, "Exploring Statia");
+        assert_eq!((show(&here(&[(0, "Statia")], None)).0, show(&here(&[(0, "Statia")], None)).2), ("Exploring Statia".into(), GAME.into()));
         // a building named like its area reads once
         assert_eq!(show(&here(&[(5, "Old Mill"), (11, "old mill")], None)).0, "In old mill");
-        // Discord's 128 characters
-        let (long_a, long_w) = ("a".repeat(100), "w".repeat(100));
-        let (d, _) = show(&here(&[(4, &long_w), (5, &long_a)], None));
-        assert_eq!(d.chars().count(), 128);
-        assert!(d.ends_with('…'));
+        // Discord's 128 characters, on the line and on the big image
+        let (long_a, long_w) = ("a".repeat(130), "w".repeat(100));
+        let (d, _, l) = show(&here(&[(4, &long_w), (5, &long_a)], None));
+        assert_eq!((d.chars().count(), l.chars().count()), (128, 128));
+        assert!(d.ends_with('…') && l.ends_with('…'));
     }
 
     #[test]
@@ -719,29 +736,34 @@ mod tests {
         let line = |v: &View, s: &Settings| presence_text(v, s).0;
         // on foot the building; in a vehicle or the water, the area
         assert_eq!(line(&v(Doing::Foot, None, None), &d), "In Dot Gallery, Old Mill");
-        assert_eq!(line(&v(Doing::Drive, None, None), &d), "Driving through Old Mill, Port Mira");
-        assert_eq!(line(&v(Doing::Fly, None, None), &d), "Flying over Old Mill, Port Mira");
-        assert_eq!(line(&v(Doing::Sail, None, None), &d), "Sailing in Old Mill, Port Mira");
-        assert_eq!(line(&v(Doing::Swim, None, None), &d), "Swimming in Old Mill, Port Mira");
-        assert_eq!(line(&v(Doing::Ride, None, None), &d), "Riding through Old Mill, Port Mira");
-        assert_eq!(line(&v(Doing::Cycle, None, None), &d), "Cycling through Old Mill, Port Mira");
-        // the second line: lead, street, time, wanted; the key leaves the time out
-        let (_, s, k) = presence_text(&v(Doing::Drive, Some(Lucia), Some(2)), &d);
-        assert_eq!(s, "Lucia · NE 2nd St · 5:17 PM · Wanted ★★");
-        assert_eq!(k, "Driving through Old Mill, Port Mira | Lucia · NE 2nd St · Wanted ★★");
-        assert_eq!(presence_text(&v(Doing::Foot, Some(Jason), Some(0)), &d).1, "Jason · NE 2nd St · 5:17 PM");
+        assert_eq!(line(&v(Doing::Drive, None, None), &d), "Driving through Old Mill");
+        assert_eq!(line(&v(Doing::Fly, None, None), &d), "Flying over Old Mill");
+        assert_eq!(line(&v(Doing::Sail, None, None), &d), "Sailing in Old Mill");
+        assert_eq!(line(&v(Doing::Swim, None, None), &d), "Swimming in Old Mill");
+        assert_eq!(line(&v(Doing::Ride, None, None), &d), "Riding through Old Mill");
+        assert_eq!(line(&v(Doing::Cycle, None, None), &d), "Cycling through Old Mill");
+        // the second line: street, time, wanted, lead; the key leaves the time out and has the big image's place
+        let (_, s, l, k) = presence_text(&v(Doing::Drive, Some(Lucia), Some(2)), &d);
+        assert_eq!(s, "NE 2nd St · 5:17 PM · Wanted ★★ · Lucia");
+        assert_eq!(l, "Old Mill, Port Mira");
+        assert_eq!(k, "Driving through Old Mill | NE 2nd St · Wanted ★★ · Lucia | Old Mill, Port Mira");
+        assert_eq!(presence_text(&v(Doing::Foot, Some(Jason), Some(0)), &d).1, "NE 2nd St · 5:17 PM · Jason");
         // minimal: the area and what the player does
         let (m, _) = settings::parse("look = minimal");
         assert_eq!(presence_text(&v(Doing::Drive, Some(Jason), Some(2)), &m),
-                   ("Driving through Old Mill".into(), String::new(), "Driving through Old Mill | -".into()));
-        // streamer: never where
+                   ("Driving through Old Mill".into(), String::new(), GAME.into(), "Driving through Old Mill | -".into()));
+        // streamer: never where, not even on the big image
         let (st, _) = settings::parse("look = streamer");
         assert_eq!(presence_text(&v(Doing::Drive, Some(Jason), Some(1)), &st),
-                   ("Driving through Leonida".into(), "Jason · 5:17 PM · Wanted ★".into(), "Driving through Leonida | Jason · Wanted ★".into()));
+                   ("Driving through Leonida".into(), "5:17 PM · Wanted ★ · Jason".into(), GAME.into(),
+                    "Driving through Leonida | Wanted ★ · Jason".into()));
         assert_eq!(line(&v(Doing::Foot, None, None), &st), "Exploring Leonida");
+        // the city off: the big image keeps the game's name
+        let (nc, _) = settings::parse("show_city = off");
+        assert_eq!(presence_text(&v(Doing::Drive, None, None), &nc).2, GAME);
         // 24 h, and no activity: the place alone
         let (t, _) = settings::parse("clock = 24h\nshow_activity = off");
-        assert_eq!(presence_text(&v(Doing::Drive, None, None), &t).0, "Old Mill, Port Mira");
+        assert_eq!(presence_text(&v(Doing::Drive, None, None), &t).0, "Old Mill");
         assert_eq!(presence_text(&v(Doing::Drive, None, None), &t).1, "NE 2nd St · 17:17");
     }
 
@@ -754,19 +776,21 @@ mod tests {
             clock: Some(C), here: here.cloned(), doing: Some(doing), vehicle: vehicle.map(String::from), ..Default::default()
         };
         let line = |v: &View| presence_text(v, &fr).0;
-        for (doing, place, both, alone) in [
-            (Doing::Drive, "Traverse Old Mill, Port Mira en voiture", "Traverse Old Mill en '90 Brava Comet", "Roule en '90 Brava Comet"),
-            (Doing::Ride, "Traverse Old Mill, Port Mira à moto", "Traverse Old Mill en '90 Brava Comet", "Roule en '90 Brava Comet"),
-            (Doing::Cycle, "Traverse Old Mill, Port Mira à vélo", "Traverse Old Mill en '90 Brava Comet", "Roule en '90 Brava Comet"),
-            (Doing::Fly, "Survole Old Mill, Port Mira", "Survole Old Mill en '90 Brava Comet", "Vole en '90 Brava Comet"),
-            (Doing::Sail, "Navigue à Old Mill, Port Mira", "Navigue à Old Mill en '90 Brava Comet", "Navigue en '90 Brava Comet"),
+        for (doing, place, alone) in [
+            (Doing::Drive, "Traverse Old Mill en voiture", "Roule en '90 Brava Comet"),
+            (Doing::Ride, "Traverse Old Mill à moto", "Roule en '90 Brava Comet"),
+            (Doing::Cycle, "Traverse Old Mill à vélo", "Roule en '90 Brava Comet"),
+            (Doing::Fly, "Survole Old Mill", "Vole en '90 Brava Comet"),
+            (Doing::Sail, "Navigue à Old Mill", "Navigue en '90 Brava Comet"),
         ] {
             assert_eq!(line(&v(doing, None, Some(&city))), place);
-            assert_eq!(line(&v(doing, Some("'90 Brava Comet"), Some(&city))), both);
+            // with a place the vehicle opens the second line
+            let with = presence_text(&v(doing, Some("'90 Brava Comet"), Some(&city)), &fr);
+            assert_eq!((with.0.as_str(), with.1.as_str()), (place, "'90 Brava Comet · NE 2nd St · 5:17 PM"));
             assert_eq!(line(&v(doing, Some("'90 Brava Comet"), None)), alone);
         }
-        assert_eq!(line(&v(Doing::Foot, None, Some(&city))), "Explore Old Mill, Port Mira");
-        assert_eq!(line(&v(Doing::Swim, None, Some(&city))), "Nage à Old Mill, Port Mira");
+        assert_eq!(line(&v(Doing::Foot, None, Some(&city))), "Explore Old Mill");
+        assert_eq!(line(&v(Doing::Swim, None, Some(&city))), "Nage à Old Mill");
         assert_eq!(line(&v(Doing::Foot, None, None)), "Explore Leonida");
         let shop = here(&[(5, "Old Mill"), (11, "Dot Gallery")], None);
         assert_eq!(line(&v(Doing::Foot, None, Some(&shop))), "Dans Dot Gallery, Old Mill");
@@ -797,29 +821,32 @@ mod tests {
             clock: Some(C), here, doing: Some(doing), vehicle: vehicle.map(String::from), ..Default::default()
         };
         let d = Settings::default();
-        let line = |v: &View, s: &Settings| presence_text(v, s).0;
-        // the vehicle in the line, and the area alone after it
-        assert_eq!(line(&v(Doing::Drive, Some("'90 Brava Comet"), Some(city.clone())), &d), "Driving a '90 Brava Comet through Old Mill");
-        assert_eq!(line(&v(Doing::Ride, Some("Ozark Mule"), Some(city.clone())), &d), "Riding an Ozark Mule through Old Mill");
-        assert_eq!(line(&v(Doing::Fly, Some("Brava Kite"), Some(city.clone())), &d), "Flying a Brava Kite over Old Mill");
-        // no place (or the place off): the vehicle alone
-        assert_eq!(line(&v(Doing::Sail, Some("Brava Skiff"), None), &d), "Sailing a Brava Skiff");
+        let lines = |v: &View, s: &Settings| { let (a, b, _, _) = presence_text(v, s); (a, b) };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        // with a place: what the player does and the area first, the vehicle opening the second line
+        assert_eq!(lines(&v(Doing::Drive, Some("'90 Brava Comet"), Some(city.clone())), &d),
+                   pair("Driving through Old Mill", "'90 Brava Comet · NE 2nd St · 5:17 PM"));
+        assert_eq!(lines(&v(Doing::Ride, Some("Ozark Mule"), Some(city.clone())), &d), pair("Riding through Old Mill", "Ozark Mule · NE 2nd St · 5:17 PM"));
+        assert_eq!(lines(&v(Doing::Fly, Some("Brava Kite"), Some(city.clone())), &d), pair("Flying over Old Mill", "Brava Kite · NE 2nd St · 5:17 PM"));
+        // no place (or the place off): the vehicle in the first line, not again in the second
+        assert_eq!(lines(&v(Doing::Sail, Some("Brava Skiff"), None), &d), pair("Sailing a Brava Skiff", "5:17 PM"));
         let (st, _) = settings::parse("look = streamer");
-        assert_eq!(line(&v(Doing::Drive, Some("'90 Brava Comet"), Some(city.clone())), &st), "Driving a '90 Brava Comet");
+        assert_eq!(lines(&v(Doing::Drive, Some("'90 Brava Comet"), Some(city.clone())), &st), pair("Driving a '90 Brava Comet", "5:17 PM"));
         // the vehicle off: as before
         let (nv, _) = settings::parse("show_vehicle = off");
-        assert_eq!(line(&v(Doing::Drive, Some("'90 Brava Comet"), Some(city.clone())), &nv), "Driving through Old Mill, Port Mira");
-        // no activity: no vehicle either, and the city stays
+        assert_eq!(lines(&v(Doing::Drive, Some("'90 Brava Comet"), Some(city.clone())), &nv), pair("Driving through Old Mill", "NE 2nd St · 5:17 PM"));
+        // no activity: no vehicle either, the area alone
         let (na, _) = settings::parse("show_activity = off");
-        assert_eq!(line(&v(Doing::Drive, Some("'90 Brava Comet"), Some(city.clone())), &na), "Old Mill, Port Mira");
+        assert_eq!(lines(&v(Doing::Drive, Some("'90 Brava Comet"), Some(city.clone())), &na), pair("Old Mill", "NE 2nd St · 5:17 PM"));
+        assert_eq!(lines(&v(Doing::Drive, Some("'90 Brava Comet"), None), &na), pair("Playing Story Mode", "5:17 PM"));
         // the radio station in the street's place, and back to the street without it
         let mut r = v(Doing::Drive, Some("'90 Brava Comet"), Some(city.clone()));
         r.station = Some("Wave 99".into());
-        assert_eq!(presence_text(&r, &d).1, "NE 2nd St · 5:17 PM".replace("NE 2nd St", "♪ Wave 99"));
+        assert_eq!(presence_text(&r, &d).1, "'90 Brava Comet · ♪ Wave 99 · 5:17 PM");
         let (nr, _) = settings::parse("show_radio = off");
-        assert_eq!(presence_text(&r, &nr).1, "NE 2nd St · 5:17 PM");
+        assert_eq!(presence_text(&r, &nr).1, "'90 Brava Comet · NE 2nd St · 5:17 PM");
         // on foot a vehicle name (one just left) is not shown
-        assert_eq!(line(&v(Doing::Foot, Some("'90 Brava Comet"), Some(city)), &d), "Exploring Old Mill, Port Mira");
+        assert_eq!(lines(&v(Doing::Foot, Some("'90 Brava Comet"), Some(city)), &d), pair("Exploring Old Mill", "NE 2nd St · 5:17 PM"));
     }
 }
 

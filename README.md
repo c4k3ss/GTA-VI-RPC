@@ -22,12 +22,12 @@
 
 ## Features
 
-* **Where you are** - the area and city ("Exploring Bayside, Vice City"), the building you're in ("In VC Heights Apts,
-  Bayside") and the street you're on, read from the game itself
-* **What you're doing** - Exploring, Driving, Riding, Cycling, Flying, Sailing or Swimming, with the vehicle's maker
-  and model ("Riding a Nagasaki SFB 1000 through Southside")
-* **The radio station** you're listening to in a vehicle ("♪ V-Rock"), **Jason or Lucia**, your **wanted stars** and
-  the **in-game time**, on the second line
+* **Where you are** - the area ("Exploring Bayside"), the building you're in ("In VC Heights Apts, Bayside") and the
+  street you're on, read from the game itself; hover the game picture for the area's city ("Bayside, Vice City")
+* **What you're doing** - Exploring, Driving, Riding, Cycling, Flying, Sailing or Swimming ("Riding through
+  Southside"), with the vehicle's maker and model first on the second line ("Nagasaki SFB 1000")
+* **The radio station** you're listening to in a vehicle ("♪ V-Rock"), the **in-game time**, your **wanted stars** and
+  **Jason or Lucia**, on the second line
 * **Your choice of what shows** - a `streamer` look that never shows where you are, and a setting for each part
 * **Runs inside the game** - one file, `vi_rpc.asi`, loaded from your runtime's `mods` folder or through an .asi
   loader; no separate app to start
@@ -39,15 +39,18 @@ What it shows:
 
 | What you're doing | First line | Second line |
 | --- | --- | --- |
-| On foot, on a road | Exploring *area*, *city* | *Jason or Lucia* · *street* · *time* |
-| On foot, off the road | Exploring *area*, *city* | *Jason or Lucia* · *time* |
-| Inside a building | In *building*, *area* | *Jason or Lucia* · *time* |
-| In a vehicle | Driving a *vehicle* through *area* | *Jason or Lucia* · *street* · *time* |
-| In a vehicle, the radio on | Driving a *vehicle* through *area* | *Jason or Lucia* · ♪ *station* · *time* |
-| Swimming | Swimming in *area*, *city* | *Jason or Lucia* · *time* |
-| Wanted by the police | as above | as above · Wanted ★★ |
-| Before the game knows where you are | Exploring Leonida | *Jason or Lucia* · *time* |
+| On foot, on a road | Exploring *area* | *street* · *time* · *Jason or Lucia* |
+| On foot, off the road | Exploring *area* | *time* · *Jason or Lucia* |
+| Inside a building | In *building*, *area* | *time* · *Jason or Lucia* |
+| In a vehicle | Driving through *area* | *vehicle* · *street* · *time* · *Jason or Lucia* |
+| In a vehicle, the radio on | Driving through *area* | *vehicle* · ♪ *station* · *time* · *Jason or Lucia* |
+| Swimming | Swimming in *area* | *time* · *Jason or Lucia* |
+| Wanted by the police | as above | Wanted ★★ before *Jason or Lucia* |
+| Before the game knows where you are | Exploring Leonida | *time* · *Jason or Lucia* |
 | Loading | Loading | |
+
+Hovering the game picture shows the area with its city ("Bayside, Vice City"). The lines are short and start with what
+matters most, because Discord cuts a long line in the small profile card.
 
 On a motorbike or scooter it says Riding, on a bicycle Cycling, in the air Flying over and on water Sailing in. The
 [settings](#install) leave parts out.
@@ -81,18 +84,18 @@ presence shows changes within a few seconds of saving the file, even while you p
   `streamer` never shows where you are (no area, building, city or street).
 * `show_place`, `show_city`, `show_street`, `show_time`, `show_character`, `show_wanted`, `show_activity`,
   `show_vehicle`, `show_radio` and `show_elapsed`, each `= true` or `= false`, turn one part on or off over the look:
-  the area and building, the city after the area, the street, the in-game time, Jason or Lucia, the wanted stars, what
+  the area and building, the area's city on the game picture, the street, the in-game time, Jason or Lucia, the wanted stars, what
   you're doing (Exploring, Driving, Riding, Cycling, Flying, Sailing, Swimming), the vehicle's name, the radio station
   you're listening to in a vehicle (in the street's place) and the time played.
 * `show_button = true` adds a "Get the mod" button that links here. Others see it; Discord doesn't let you click your
   own.
 * `clock = 24h` shows the in-game time as 17:05 instead of 5:05 PM.
-* `language = fr` shows the presence in French ("Traverse Little Cuba en '90 Annis Elegy"); `en`, English, is the
+* `language = fr` shows the presence in French ("Traverse Little Cuba en voiture"); `en`, English, is the
   default. Names of places, streets, vehicles and stations stay as the game has them.
 * `logging = off` stops writing `vi_rpc.log` and leaves both log files as they are. Use `logging = on` (the
   default) to resume. It applies within a few seconds of a save; turned off while you play, the log's last line says
-  so. You can also use `true` or `false`. A value it doesn't take keeps logging on, and the log says so. Logging also
-  stays on while `vi_rpc.toml` can't be read, so the log can say why. Discord updates continue either way.
+  so. You can also use `true` or `false`. A value it doesn't take keeps logging on, and the log says so. If
+  `vi_rpc.toml` can't be read when the game starts, logging stays on, so the log can say why. Discord updates continue either way.
 
 Updates:
 

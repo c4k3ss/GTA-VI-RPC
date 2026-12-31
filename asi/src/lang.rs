@@ -24,9 +24,9 @@ impl Language {
 pub struct Activity {
     /// {place}
     pub place: &'static str,
-    /// In a named vehicle: {vehicle} and {place}, and {vehicle} alone where the place is not shown. None on foot and
-    /// swimming.
-    pub vehicle: Option<(&'static str, &'static str)>,
+    /// {vehicle}, in a named vehicle where the place is not shown (with a place, the vehicle opens the second line).
+    /// None on foot and swimming.
+    pub vehicle: Option<&'static str>,
 }
 
 pub struct Lines {
@@ -65,11 +65,11 @@ static EN: Lines = Lines {
     building: "In {building}",
     building_area: "In {building}, {area}",
     foot: Activity { place: "Exploring {place}", vehicle: None },
-    drive: Activity { place: "Driving through {place}", vehicle: Some(("Driving {vehicle} through {place}", "Driving {vehicle}")) },
-    ride: Activity { place: "Riding through {place}", vehicle: Some(("Riding {vehicle} through {place}", "Riding {vehicle}")) },
-    cycle: Activity { place: "Cycling through {place}", vehicle: Some(("Cycling {vehicle} through {place}", "Cycling {vehicle}")) },
-    fly: Activity { place: "Flying over {place}", vehicle: Some(("Flying {vehicle} over {place}", "Flying {vehicle}")) },
-    sail: Activity { place: "Sailing in {place}", vehicle: Some(("Sailing {vehicle} in {place}", "Sailing {vehicle}")) },
+    drive: Activity { place: "Driving through {place}", vehicle: Some("Driving {vehicle}") },
+    ride: Activity { place: "Riding through {place}", vehicle: Some("Riding {vehicle}") },
+    cycle: Activity { place: "Cycling through {place}", vehicle: Some("Cycling {vehicle}") },
+    fly: Activity { place: "Flying over {place}", vehicle: Some("Flying {vehicle}") },
+    sail: Activity { place: "Sailing in {place}", vehicle: Some("Sailing {vehicle}") },
     swim: Activity { place: "Swimming in {place}", vehicle: None },
     wanted: "Wanted {stars}",
     button: "Get the mod",
@@ -81,11 +81,11 @@ static FR: Lines = Lines {
     building: "Dans {building}",
     building_area: "Dans {building}, {area}",
     foot: Activity { place: "Explore {place}", vehicle: None },
-    drive: Activity { place: "Traverse {place} en voiture", vehicle: Some(("Traverse {place} en {vehicle}", "Roule en {vehicle}")) },
-    ride: Activity { place: "Traverse {place} à moto", vehicle: Some(("Traverse {place} en {vehicle}", "Roule en {vehicle}")) },
-    cycle: Activity { place: "Traverse {place} à vélo", vehicle: Some(("Traverse {place} en {vehicle}", "Roule en {vehicle}")) },
-    fly: Activity { place: "Survole {place}", vehicle: Some(("Survole {place} en {vehicle}", "Vole en {vehicle}")) },
-    sail: Activity { place: "Navigue à {place}", vehicle: Some(("Navigue à {place} en {vehicle}", "Navigue en {vehicle}")) },
+    drive: Activity { place: "Traverse {place} en voiture", vehicle: Some("Roule en {vehicle}") },
+    ride: Activity { place: "Traverse {place} à moto", vehicle: Some("Roule en {vehicle}") },
+    cycle: Activity { place: "Traverse {place} à vélo", vehicle: Some("Roule en {vehicle}") },
+    fly: Activity { place: "Survole {place}", vehicle: Some("Vole en {vehicle}") },
+    sail: Activity { place: "Navigue à {place}", vehicle: Some("Navigue en {vehicle}") },
     swim: Activity { place: "Nage à {place}", vehicle: None },
     // not "Recherché": Lucia would need "Recherchée"
     wanted: "Indice de recherche {stars}",
@@ -131,7 +131,7 @@ mod tests {
                 let a = t.doing(d);
                 assert_eq!(slots(a.place), "place");
                 assert_eq!(a.vehicle.is_none(), matches!(d, Doing::Foot | Doing::Swim));
-                if let Some((both, alone)) = a.vehicle { assert_eq!((slots(both), slots(alone)), ("place vehicle".into(), "vehicle".into())); }
+                if let Some(alone) = a.vehicle { assert_eq!(slots(alone), "vehicle"); }
             }
             assert!(t.button.chars().count() <= 32, "Discord's limit for a button");
         }

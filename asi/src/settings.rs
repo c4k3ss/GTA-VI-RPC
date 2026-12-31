@@ -11,7 +11,7 @@ pub struct Settings {
     pub look: Look,
     /// the area, and on foot the building ("In Pinewood Motel, Stockyard")
     pub place: bool,
-    /// the city or county after the area ("Stockyard, Vice City")
+    /// the city or county after the area, in the text that shows on hovering the big image ("Stockyard, Vice City")
     pub city: bool,
     pub street: bool,
     /// the in-game time
@@ -22,7 +22,8 @@ pub struct Settings {
     pub wanted: bool,
     /// what the player does: Exploring, Driving, Riding, Cycling, Flying, Sailing, Swimming
     pub activity: bool,
-    /// the vehicle's name, with what the player does ("Driving a '90 Annis Elegy through Stockyard")
+    /// the vehicle's name, first on the second line ("'90 Annis Elegy · ♪ V-Rock"), or with what the player does when no
+    /// place is shown ("Driving a '90 Annis Elegy")
     pub vehicle: bool,
     /// the radio station the player listens to in a vehicle, in place of the street ("♪ <station>")
     pub radio: bool,
